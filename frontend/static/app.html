@@ -284,10 +284,44 @@ RENDER.dashboard = async ()=>{
     :`<p class="muted">No activity yet.</p>`));
   two.append(up, act); pane.appendChild(two);
 
+  const done = ob.steps.filter(s=>s.done).length;
+  if(done<=1){
+    pane.appendChild(el('div',{class:'panel'},`
+      <h3>👋 Welcome to E-ZFlow</h3>
+      <p>Turn conversations into professional, fully explained quotes — then jobs, materials and schedules. Start here:</p>
+      <ol style="line-height:2">
+        <li><strong>Add a customer</strong> — their name, phone and email.
+          <button class="btn" onclick="switchTab('customers')">Add customer</button></li>
+        <li><strong>Create a quote</strong> — pick skills, hours and materials; we price it and explain exactly why.
+          <button class="btn" onclick="switchTab('quotes')">New quote</button></li>
+        <li><strong>Send it</strong> — your customer gets a private link to view and approve.
+          When they approve, the job is created automatically.</li>
+      </ol>
+      <p class="muted">Shortcut: type it in the <a href="#" onclick="switchTab('assistant');return false">Assistant</a> —
+        “Create a quote for John Smith. Replace the water heater and schedule it for Tuesday.”</p>`));
+  }
+
   if(pending.length){
-    pane.appendChild(el('div',{class:'panel'},`<h3>Onboarding — ${ob.steps.filter(s=>s.done).length}/${ob.steps.length} done</h3>
-      <ul class="checklist">${ob.steps.map(s=>
-        `<li class="${s.done?'done':''}">${esc(s.step.replaceAll('_',' '))}</li>`).join('')}</ul>`));
+    const HELP = {
+      company_created:              ['Create your company account', 'billing'],
+      business_info:                ['Add your business address, phone and logo — customers see these on quotes', 'org'],
+      pricing_configured:           ['Set your overhead and profit margin (how much you charge above costs)', 'org'],
+      skills_configured:            ['List your crew skills (e.g. Plumbing, Roofing)', 'org'],
+      labor_rates_configured:       ['Set the hourly rate for each skill', 'org'],
+      overhead_configured:          ['Set your overhead % (truck, insurance, office costs)', 'org'],
+      material_settings_configured: ['Set your materials markup %', 'org'],
+      employees_invited:            ['Invite your team (optional — skip if you work solo)', 'org'],
+      first_job_created:            ['Create your first job', 'jobs'],
+      first_quote_generated:        ['Create your first quote', 'quotes'],
+      first_quote_approved:         ['Get a customer to approve a quote', 'quotes'],
+    };
+    const shown = pending.slice(0,4).map(s=>{
+      const h = HELP[s.step] || [s.step.replaceAll('_',' '),'dashboard'];
+      return `<li>${esc(h[0])} <button class="btn" onclick="switchTab('${h[1]}')">Do it →</button></li>`;
+    }).join('');
+    pane.appendChild(el('div',{class:'panel'},`<h3>Getting started — ${done}/${ob.steps.length} done</h3>
+      <ul class="checklist">${shown}</ul>
+      ${pending.length>4?`<p class="muted">${pending.length-4} more step${pending.length-4>1?'s':''} after these.</p>`:''}`));
   }
 };
 
@@ -303,6 +337,16 @@ RENDER.assistant = async ()=>{
   const text = el('input',{id:'chat-input',placeholder:'e.g. Quote for Alice Green, rewiring the garage panel, 8 hours, send it'});
   const go = el('button',{class:'btn primary',id:'chat-go'},'Run');
   input.append(text,go); panel.append(log,input); pane.appendChild(panel);
+  const chips = el('div',{class:'row',style:'margin-top:10px'});
+  chips.appendChild(el('span',{class:'muted'},'Try one:'));
+  ['Quote for Mike Ross — replace water heater, 5 hours plumbing, heater costs 650 dollars, send it to him',
+   'Quote for Alice Green — rewire the garage panel, 8 hours electrical',
+   'Quote for Dana Lee — install sod, 6 hours landscaping, schedule it for Tuesday'].forEach(t=>{
+    const chip = el('button',{class:'btn',title:t}, t.split('—')[0].trim() + '…');
+    chip.addEventListener('click',()=>{ text.value=t; run(); });
+    chips.appendChild(chip);
+  });
+  pane.appendChild(chips);
 
   async function run(){
     const t = text.value.trim(); if(!t) return;
@@ -339,8 +383,11 @@ RENDER.quotes = async ()=>{
   const pane = $('#tab-quotes'); pane.innerHTML='';
 
   const form = el('div',{class:'panel'},`<h3>New quote</h3>
+    ${customers.customers.length===0?`<p class="muted">First add a customer — quotes are always for one person or business.
+      <button class="btn" onclick="switchTab('customers')">Add a customer</button></p>`:''}
     <div class="row">
       <div><label>Customer</label><select id="q-cust">${customers.customers.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></div>
+      <div><label>Job title</label><input id="q-title" placeholder="e.g. Replace water heater"></div>
       <div><label>Trade</label><select id="q-trade">
         ${['roofing','plumbing','electrical','landscaping','autobody'].map(t=>`<option>${t}</option>`).join('')}</select></div>
       <div><label>Skill</label><select id="q-skill">${skills.skills.filter(s=>s.is_active).map(s=>`<option value="${s.id}" data-rate="${s.hourly_rate}" data-name="${esc(s.name)}" data-level="${s.level}">${esc(s.name)} — $${s.hourly_rate}/h</option>`).join('')}</select></div>
@@ -367,7 +414,7 @@ RENDER.quotes = async ()=>{
       const d = await api('/quotes',{method:'POST',body:{
         org_customer_id: form.querySelector('#q-cust').value,
         trade: form.querySelector('#q-trade').value,
-        title: 'Quote from web app',
+        title: form.querySelector('#q-title').value.trim() || 'Quote from web app',
         labor_lines: labor, material_lines: materials}});
       showBanner(`Quote ${d.quote_id} created — ${money(d.result.recommended_price)} (${money(d.result.total_with_tax)} with tax)`, true);
       switchTab('quotes');

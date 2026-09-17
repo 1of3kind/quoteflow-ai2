@@ -59,7 +59,7 @@ PLANS: dict[str, Plan] = {
         limits={"quotes_per_month": 10, "trades": 1, "team_members": 1},
     ),
     "pro": Plan(
-        id="pro", name="Pro", price_monthly=49, price_annual=39,
+        id="pro", name="Pro", price_monthly=99, price_annual=79,
         stripe_price_id_monthly=os.getenv("STRIPE_PRICE_PRO_MONTHLY", "price_pro_monthly"),
         stripe_price_id_annual=os.getenv("STRIPE_PRICE_PRO_ANNUAL", "price_pro_annual"),
         features=["Unlimited quotes", "All trades", "SMS + Email + Voice",
@@ -67,7 +67,7 @@ PLANS: dict[str, Plan] = {
         limits={"quotes_per_month": float("inf"), "trades": 5, "team_members": 3},
     ),
     "business": Plan(
-        id="business", name="Business", price_monthly=99, price_annual=79,
+        id="business", name="Business", price_monthly=175, price_annual=139,
         stripe_price_id_monthly=os.getenv("STRIPE_PRICE_BUSINESS_MONTHLY", "price_business_monthly"),
         stripe_price_id_annual=os.getenv("STRIPE_PRICE_BUSINESS_ANNUAL", "price_business_annual"),
         features=["Everything in Pro", "White-label branding", "API access",
