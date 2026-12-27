@@ -1,5 +1,6 @@
 """Unified notification service across SMS, email, voice."""
 
+import asyncio
 import logging
 from typing import Optional, List
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ class Notification:
     subject: Optional[str]
     body: str
     media_url: Optional[str] = None
+    from_number: Optional[str] = None
+    sender_name: Optional[str] = None
 
 
 class NotificationService:
@@ -35,7 +38,9 @@ class NotificationService:
                     notification.to_phone, notification.body, notification.media_url,
                 )
             else:
-                results["sms"] = self.sms.send_text(notification.to_phone, notification.body)
+                results["sms"] = await asyncio.to_thread(
+                    self.sms.send_text, notification.to_phone, notification.body,
+                    notification.from_number)
 
         if notification.channel in ("email", "both") and notification.to_email:
             results["email"] = await self.email.send_quote_email(
@@ -43,6 +48,7 @@ class NotificationService:
                 notification.subject or "Your Quote from E-ZFlow",
                 notification.body,
                 "quote_id",
+                sender_name=notification.sender_name,
             )
         return results
 

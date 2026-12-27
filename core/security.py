@@ -44,6 +44,18 @@ async def verify_email_webhook(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid email webhook secret")
 
 
+def is_allowed_twilio_media_redirect(url: str) -> bool:
+    """Where api.twilio.com hands media downloads off to. Fetched WITHOUT our
+    Twilio credentials."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False
+    if parsed.hostname in {"media.twiliocdn.com", "mms.twiliocdn.com"}:
+        return True
+    return (parsed.hostname == "s3-external-1.amazonaws.com"
+            and parsed.path.startswith("/media.twiliocdn.com/"))
+
+
 def is_allowed_twilio_media_url(url: str) -> bool:
     parsed = urlparse(url)
     return parsed.scheme == "https" and parsed.hostname in {"api.twilio.com", "media.twiliocdn.com"}

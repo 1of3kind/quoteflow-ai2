@@ -292,8 +292,8 @@ class ConversationManager:
 
 RESPONSE_TEMPLATES = {
     "greeting": (
-        "Hi! I'm the E-ZFlow assistant. I can give you an instant quote "
-        "for your project. What type of work do you need?\n\n"
+        "Hi! Tell us about your project and we'll get you a quote. "
+        "What type of work do you need?\n\n"
         "Reply with: landscaping, roofing, plumbing, autobody, or electrical"
     ),
     "trade_select": (
@@ -305,7 +305,7 @@ RESPONSE_TEMPLATES = {
         "I need a few more photos to complete your quote. Please send: {missing_photos}"
     ),
     "analyzing": (
-        "Thanks for the photos! I'm analyzing them now. This takes about 30 seconds..."
+        "Thanks, we got your photos! We'll review them and send you a quote."
     ),
     "quote_ready": (
         "Your quote is ready! Here are the details:\n\n{quote_text}\n\n"
@@ -316,8 +316,8 @@ RESPONSE_TEMPLATES = {
         "Are you ready to move forward? Reply YES to book or NO if you have questions."
     ),
     "booked": (
-        "Excellent! Your job has been scheduled. "
-        "An agent will contact you within 24 hours to confirm timing. "
+        "Great, your quote is approved. "
+        "We'll contact you to set a time. "
         "Quote #{quote_id} | Total: ${total}"
     ),
 }

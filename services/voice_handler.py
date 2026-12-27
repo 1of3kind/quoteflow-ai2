@@ -24,7 +24,7 @@ class VoiceHandler:
             timeout=5,
         )
         gather.say(
-            "Thank you for calling E-ZFlow. "
+            "Thank you for calling. "
             "For landscaping, press 1. "
             "For roofing, press 2. "
             "For plumbing, press 3. "
@@ -39,9 +39,9 @@ class VoiceHandler:
     def create_photo_instructions(self, trade: str) -> str:
         resp = VoiceResponse()
         resp.say(
-            f"You selected {trade}. To get your instant quote, "
+            f"You selected {trade}. To get your quote, "
             f"please text photos of the work area to this phone number. "
-            f"Once we receive your photos, we'll text you a quote within 2 minutes.",
+            f"Once we receive your photos, we'll review them and text you a quote.",
             voice="Polly.Joanna",
         )
         resp.hangup()

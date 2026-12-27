@@ -142,7 +142,9 @@ async def run_command(body: CommandIn, request: Request,
     if cmd.send_quote:
         from api.routes.quotes_routes import send_quote as send_quote_handler
         sent = await send_quote_handler(quote_out["quote_id"], request, ctx, session)
-        actions.append({"action": "quote_sent", "quote_id": quote_out["quote_id"]})
+        actions.append({"action": "quote_sent", "quote_id": quote_out["quote_id"],
+                        "delivered": sent["delivery"]["delivered"],
+                        "approval_url": sent["approval_url"]})
 
     await audit(session, "assistant.command_executed", ctx=ctx,
                 actions=[a["action"] for a in actions])
@@ -153,6 +155,7 @@ async def run_command(body: CommandIn, request: Request,
     if job_out:
         summary += f" Scheduled for {cmd.schedule_date}."
     if cmd.send_quote:
-        summary += " Quote sent to the customer."
+        summary += (" Quote sent to the customer." if sent["delivery"]["delivered"]
+                    else f" It wasn't delivered automatically. Share this link: {sent['approval_url']}")
 
     return {"understood": cmd.__dict__, "actions": actions, "summary": summary}

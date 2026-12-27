@@ -13,7 +13,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from core.conversation_manager import ConversationManager, ConversationStage, get_response
@@ -124,6 +124,15 @@ async def health():
     }
 
 
+def _twiml_response(xml: str) -> Response:
+    """Twilio only accepts XML; a bare str would be sent as a JSON string."""
+    return Response(content=xml, media_type="application/xml")
+
+
+def _twiml(message: str) -> Response:
+    return _twiml_response(app.state.sms.create_response(message))
+
+
 # ─── Inbound webhooks (signature-verified, public) ──────────────────────────
 
 async def resolve_sms_tenant(session, to_number: str):
@@ -167,7 +176,7 @@ async def webhook_sms(request: Request):
         security_event("inbound_sms_unmapped_number", to=to_number)
         # Tell the sender's phone this number isn't served; create nothing —
         # no conversation, no customer, no organization leak.
-        return app.state.sms.create_response(
+        return _twiml(
             "Sorry — this number is not accepting messages right now.")
 
     customer_id = f"sms:{organization_id}:{data['from']}"
@@ -190,7 +199,7 @@ async def webhook_sms(request: Request):
         required = ", ".join(config.required_photos)
 
         response_text = get_response("trade_select", required_photos=required)
-        return app.state.sms.create_response(response_text)
+        return _twiml(response_text)
 
     if media_urls and conv.trade:
         await app.state.conversations.add_photos(customer_id, media_urls)
@@ -199,7 +208,7 @@ async def webhook_sms(request: Request):
                                        organization_id=organization_id)
 
         response_text = get_response("analyzing")
-        return app.state.sms.create_response(response_text)
+        return _twiml(response_text)
 
     if body in ("accept", "yes", "book", "schedule") and conv.quote_id:
         # Customer approval via SMS reply — the real accept path (MUST-FIX #2).
@@ -213,22 +222,18 @@ async def webhook_sms(request: Request):
                     and q.status == "sent"
                     and (q.expires_at is None or q.expires_at > _dt.utcnow())):
                 accepted = await _accept_quote_for_customer(session, q, via="sms_reply")
+        if not accepted:
+            return _twiml("That quote isn't open for approval right now. "
+                          "We'll be in touch with you shortly.")
         await app.state.conversations.update_stage(customer_id, ConversationStage.BOOKED)
-        total = ""
-        if accepted:
-            from core.database import QuoteModel as _QM
-            async with _ASL() as session:
-                q2 = await session.get(_QM, conv.quote_id)
-                total = f" Total: ${q2.total:,.2f}." if q2 else ""
-        response_text = get_response("booked", quote_id=conv.quote_id, total=total)
-        return app.state.sms.create_response(response_text)
+        return _twiml(get_response("booked", quote_id=q.quote_id, total=f"{q.total:,.2f}"))
 
     if conv.stage == ConversationStage.GREETING:
         response_text = get_response("greeting")
     else:
         response_text = "I'm not sure what you mean. Reply with your trade type or send photos of the work area."
 
-    return app.state.sms.create_response(response_text)
+    return _twiml(response_text)
 
 
 @app.post("/webhook/email")
@@ -293,8 +298,8 @@ async def webhook_email(request: Request):
 
         await app.state.email.send_quote_email(
             email.from_email,
-            "Photo received - analyzing now",
-            "Thanks for the photos! Our AI is analyzing them now. You'll receive your quote within 2 minutes.",
+            "We got your photos",
+            "Thanks, we got your photos! We'll review them and send you a quote.",
             "ack",
         )
 
@@ -306,7 +311,7 @@ async def voice_welcome(request: Request):
     """Twilio voice webhook: initial greeting."""
     form = await request.form()
     await verify_twilio_request(request, {key: str(value) for key, value in form.items()})
-    return app.state.voice.create_welcome_response()
+    return _twiml_response(app.state.voice.create_welcome_response())
 
 
 @app.post("/voice/trade-select")
@@ -323,7 +328,7 @@ async def voice_trade_select(request: Request, Digits: str = None):
     }
     digits = Digits or form.get("Digits", "")
     trade = trades.get(str(digits), "unknown")
-    return app.state.voice.create_photo_instructions(trade)
+    return _twiml_response(app.state.voice.create_photo_instructions(trade))
 
 
 @app.post("/webhook/stripe")

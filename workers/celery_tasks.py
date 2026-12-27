@@ -6,20 +6,22 @@ persisted with a full reproducibility snapshot, and usage-metered against
 the org's subscription.
 """
 
+import asyncio
 import os
 import logging
 import secrets
+import tempfile
 from datetime import datetime, timedelta
 from typing import List, Optional
 
+import httpx
 from celery import Celery
+from celery.exceptions import Retry
 
 from core.image_analyzer import get_analyzer
-from core.quote_calculator import QuoteCalculator
 from core.conversation_manager import ConversationManager, ConversationStage, get_response
-from core.security import is_allowed_twilio_media_url
-from services.notification_service import NotificationService
-from materials.order_manager import get_order_manager
+from core.security import is_allowed_twilio_media_redirect, is_allowed_twilio_media_url
+from services.quote_delivery import deliver, notify_owner, org_sms_number
 
 logger = logging.getLogger("celery_tasks")
 
@@ -59,10 +61,13 @@ _TRADE_SKILL_LEVEL = {
 _FALLBACK_RATE = {"junior": 25.0, "standard": 45.0, "master": 68.0}
 
 
-async def _engine_quote_for_analysis(organization_id: Optional[str], trade: str, analysis) -> dict:
+async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
+                                     phone: Optional[str] = None,
+                                     email: Optional[str] = None) -> dict:
     """Build a PricingInput from the org's settings + skill rates and the
     image analysis, compute it with the authoritative engine, and persist
-    the quote with its reproducibility snapshot."""
+    the quote as a DRAFT. A photo gives a rough labor estimate and no
+    materials, so the contractor completes it before a customer sees a price."""
     from core.database import (
         AsyncSessionLocal, OrganizationModel, SkillRateModel, QuoteModel,
     )
@@ -106,154 +111,230 @@ async def _engine_quote_for_analysis(organization_id: Optional[str], trade: str,
             title=f"{trade.title()} service",
         )
         result = compute(pricing_input)
+        customer = await _find_or_create_customer(session, organization_id, phone, email)
         quote_id = f"Q-{trade[:3].upper()}-{secrets.token_hex(4).upper()}"
         valid_days = settings.get("valid_days", 14)
         quote = QuoteModel(
             quote_id=quote_id,
             organization_id=organization_id,
             trade=trade,
-            customer_id="",
+            org_customer_id=customer.id,
+            customer_id=customer.id,
             title=pricing_input.title,
             line_items=[*result.labor_lines, *result.material_lines],
             subtotal=result.recommended_price,
             tax_rate=pricing_input.tax_rate,
             tax_amount=result.tax_amount,
             total=result.total_with_tax,
-            breakdown=result.as_dict(),
+            breakdown={**result.as_dict(), "photo_analysis": {
+                "confidence": analysis.confidence, "notes": analysis.notes,
+                "materials_visible": analysis.materials_visible,
+            }},
             engine_input=pricing_input.snapshot(),
             engine_result=result.as_dict(),
             valid_days=valid_days,
             expires_at=datetime.utcnow() + timedelta(days=valid_days),
-            status="sent",
-            sent_at=datetime.utcnow(),
-            notes=f"Auto-generated from photo analysis. Confidence: {analysis.confidence:.0%}. {analysis.notes}",
+            status="draft",
         )
         session.add(quote)
 
-        if organization_id:
-            from payments.billing import get_billing_service
-            service = get_billing_service()
-            await service.ensure_subscription(session, organization_id)
-            await service.record_quote_usage(session, organization_id)
+        from payments.billing import get_billing_service
+        await get_billing_service().record_quote_usage(session, organization_id)
         await session.commit()
 
     return {"quote_id": quote_id, "total": result.total_with_tax,
-            "result": result, "explanation": result.explanation_text()}
+            "customer_name": customer.name}
+
+
+async def _find_or_create_customer(session, organization_id: str,
+                                   phone: Optional[str], email: Optional[str]):
+    """Match an inbound contact to the org's customer list, else add them."""
+    from core.database import OrgCustomerModel
+    from services.quote_delivery import normalize_phone
+    from sqlalchemy import select
+
+    phone = normalize_phone(phone)
+    rows = (await session.execute(select(OrgCustomerModel).where(
+        OrgCustomerModel.organization_id == organization_id))).scalars().all()
+    for c in rows:
+        if phone and normalize_phone(c.phone) == phone:
+            return c
+        if email and (c.email or "").lower() == email.lower():
+            return c
+    customer = OrgCustomerModel(organization_id=organization_id, phone=phone, email=email,
+                                name=f"New customer {phone or email or ''}".strip())
+    session.add(customer)
+    await session.flush()
+    return customer
+
+
+def _run(coro):
+    """Run one task's async work in one event loop.
+
+    Pooled database connections belong to the loop that opened them, so the
+    pool is emptied before the loop closes and the next task starts clean.
+    """
+    from core import database
+
+    async def main():
+        try:
+            return await coro
+        finally:
+            await database.engine.dispose()
+
+    return asyncio.run(main())
+
+
+def _download_photo(url: str) -> str:
+    """Fetch one Twilio photo to a temp file. Credentials go only to
+    api.twilio.com, never to the storage host it redirects to."""
+    limit = 20 * 1024 * 1024
+    if not is_allowed_twilio_media_url(url):
+        raise ValueError("Unsupported media URL host")
+    auth = (os.getenv("TWILIO_ACCOUNT_SID", ""), os.getenv("TWILIO_AUTH_TOKEN", ""))
+    for _ in range(4):
+        with httpx.stream("GET", url, auth=auth, timeout=30, follow_redirects=False) as resp:
+            if resp.is_redirect:
+                url = str(httpx.URL(url).join(resp.headers["location"]))
+                if not is_allowed_twilio_media_redirect(url):
+                    raise ValueError("Unsupported media redirect host")
+                auth = None
+                continue
+            resp.raise_for_status()
+            total = 0
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
+                try:
+                    for chunk in resp.iter_bytes():
+                        total += len(chunk)
+                        if total > limit:
+                            raise ValueError("Image exceeds 20 MB limit")
+                        f.write(chunk)
+                except Exception:
+                    os.unlink(f.name)
+                    raise
+            return f.name
+    raise ValueError("Too many media redirects")
+
+
+async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], trade: str,
+                                   organization_id: str) -> dict:
+    """Analyze photos, draft a quote, and hand it to the contractor."""
+    from core import database
+    from payments.billing import get_billing_service
+
+    conv = await conversation_mgr.get(customer_id)
+    phone = conv.customer_phone if conv else None
+    email = conv.customer_email if conv else None
+    who = phone or email or "A customer"
+
+    async with database.AsyncSessionLocal() as session:
+        allowance = await get_billing_service().check_quote_allowance(session, organization_id)
+        await session.commit()
+
+    problem = analysis = None
+    if not allowance["allowed"]:
+        problem = "Your plan doesn't allow more quotes right now."
+    else:
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        # Sample data is for development. Real customers never get made-up numbers.
+        if not api_key and os.getenv("APP_ENV", "development") == "production":
+            problem = "Photo analysis isn't set up."
+        else:
+            analysis = await get_analyzer(api_key, mock=not api_key).analyze_batch(photo_paths, trade)
+            if analysis.confidence <= 0:
+                problem = "The photos couldn't be read."
+
+    if problem:
+        async with database.AsyncSessionLocal() as session:
+            await notify_owner(
+                session, organization_id, f"New {trade} request from {who}",
+                f"{who} sent photos for a {trade} job. {problem} "
+                "Please contact them and create the quote yourself.")
+        return {"status": "needs_contractor", "reason": problem, "customer_id": customer_id}
+
+    draft = await _engine_quote_for_analysis(organization_id, trade, analysis, phone, email)
+    # The quote is saved. A failed alert must not trigger a retry and a duplicate.
+    try:
+        await conversation_mgr.set_quote_id(customer_id, draft["quote_id"])
+        async with database.AsyncSessionLocal() as session:
+            await notify_owner(
+                session, organization_id, f"Draft {trade} quote ready to check",
+                f"{draft['customer_name']} sent photos for a {trade} job. "
+                f"Draft {draft['quote_id']} covers labor only (${draft['total']:,.2f} with tax). "
+                "Add materials, check the hours, then send it from Quotes.")
+    except Exception as e:
+        logger.error("Draft %s saved but follow-through failed: %s", draft["quote_id"], e)
+    return {"status": "draft", "quote_id": draft["quote_id"], "total": draft["total"],
+            "customer_id": customer_id, "organization_id": organization_id}
 
 
 @celery_app.task(bind=True, max_retries=2)
 def process_photos_and_quote(self, customer_id: str, photo_urls: List[str], trade: str,
-                             organization_id: Optional[str] = None):
-    """Async task: download photos, analyze, calculate quote, send to customer."""
+                             organization_id: str):
+    """Async task: download photos, analyze them, draft a quote for review."""
+    photo_paths = []
     try:
-        import asyncio
-        import httpx
-        import tempfile
-
-        local_paths = []
         for url in photo_urls:
             try:
-                if not is_allowed_twilio_media_url(url):
-                    raise ValueError("Unsupported media URL host")
-                auth = (os.getenv("TWILIO_ACCOUNT_SID"), os.getenv("TWILIO_AUTH_TOKEN"))
-                with httpx.stream("GET", url, auth=auth, timeout=30, follow_redirects=False) as resp:
-                    resp.raise_for_status()
-                    content_length = int(resp.headers.get("content-length", "0"))
-                    if content_length > 20 * 1024 * 1024:
-                        raise ValueError("Image exceeds 20 MB limit")
-                    total = 0
-                    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
-                        for chunk in resp.iter_bytes():
-                            total += len(chunk)
-                            if total > 20 * 1024 * 1024:
-                                raise ValueError("Image exceeds 20 MB limit")
-                            f.write(chunk)
-                        local_paths.append(f.name)
+                photo_paths.append(_download_photo(url))
             except Exception as e:
-                logger.warning(f"Failed to download {url}: {e}")
-
-        if not local_paths:
+                logger.warning("Failed to download %s: %s", url, e)
+        if not photo_paths and self.request.retries < self.max_retries:
             raise self.retry(countdown=30)
-
-        api_key = os.getenv("OPENAI_API_KEY")
-        analyzer = get_analyzer(api_key, mock=(not api_key))
-        analysis = asyncio.run(analyzer.analyze_batch(local_paths, trade))
-
-        # Authoritative pricing engine path (org-scoped, reproducible).
-        engine_out = asyncio.run(
-            _engine_quote_for_analysis(organization_id, trade, analysis))
-        quote_id = engine_out["quote_id"]
-        quote_text = engine_out["explanation"]
-
-        conv = asyncio.run(conversation_mgr.get(customer_id))
-        if conv:
-            asyncio.run(conversation_mgr.set_quote_id(customer_id, quote_id))
-            asyncio.run(conversation_mgr.update_stage(customer_id, ConversationStage.QUOTE_SENT))
-
-        notifier = NotificationService()
-        asyncio.run(notifier.send_quote(
-            phone=conv.customer_phone if conv else None,
-            email=conv.customer_email if conv else None,
-            quote_text=quote_text,
-            quote_id=quote_id,
-        ))
-
-        for path in local_paths:
-            try:
-                os.unlink(path)
-            except Exception:
-                pass
-
-        # Auto-create materials order only for legacy (non-org) flow.
-        materials_order_id = None
-        if not organization_id:
-            calculator = QuoteCalculator()
-            legacy_quote = calculator.calculate(trade, customer_id, analysis)
-            order_manager = get_order_manager()
-            materials_order = asyncio.run(order_manager.create_materials_order(legacy_quote, trade))
-            materials_order_id = materials_order.order_id if materials_order else None
-
-        return {
-            "status": "success",
-            "quote_id": quote_id,
-            "total": engine_out["total"],
-            "materials_order_id": materials_order_id,
-            "customer_id": customer_id,
-            "organization_id": organization_id,
-        }
-
+        # Out of retries with no photos: the unreadable-photo path tells the owner.
+        return _run(_draft_quote_from_photos(
+            customer_id, photo_paths or ["missing"], trade, organization_id))
+    except Retry:
+        raise
     except Exception as e:
-        logger.error(f"Quote generation failed: {e}")
-        if self.request.retries < 2:
+        logger.error("Quote generation failed: %s", e)
+        if self.request.retries < self.max_retries:
             raise self.retry(countdown=60)
         return {"status": "failed", "error": str(e), "customer_id": customer_id}
+    finally:
+        for path in photo_paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+async def _follow_up(customer_id: str, quote_id: str) -> dict:
+    from core import database
+    from core.database import OrganizationModel, QuoteModel
+
+    conv = await conversation_mgr.get(customer_id)
+    if not conv or conv.stage != ConversationStage.QUOTE_SENT:
+        return {"status": "skipped", "reason": "not waiting on a quote"}
+    async with database.AsyncSessionLocal() as session:
+        q = await session.get(QuoteModel, quote_id)
+        if (q is None or q.organization_id != conv.organization_id or q.status != "sent"
+                or (q.expires_at and q.expires_at < datetime.utcnow())):
+            return {"status": "skipped", "reason": "quote no longer open"}
+        org = await session.get(OrganizationModel, q.organization_id)
+        number = await org_sms_number(session, q.organization_id)
+        # One follow-up per sent quote. Moving on first means a crash skips a
+        # reminder rather than texting the customer every hour.
+        await conversation_mgr.update_stage(customer_id, ConversationStage.FOLLOW_UP)
+        result = await deliver(conv.customer_phone if number else None, conv.customer_email,
+                               f"Your quote from {org.name}",
+                               get_response("follow_up", quote_id=quote_id),
+                               from_number=number, sender_name=org.name)
+    return {"status": "sent" if result["delivered"] else "not_delivered",
+            "customer_id": customer_id, "quote_id": quote_id}
 
 
 @celery_app.task
 def send_follow_up(customer_id: str, quote_id: str):
-    """Send follow-up for pending quotes."""
-    import asyncio
-    conv = asyncio.run(conversation_mgr.get(customer_id))
-    if not conv or conv.stage == ConversationStage.BOOKED:
-        return {"status": "skipped", "reason": "already booked or no conversation"}
-
-    message = get_response("follow_up", quote_id=quote_id)
-    notifier = NotificationService()
-    notifier.send_follow_up(
-        phone=conv.customer_phone,
-        email=conv.customer_email,
-        quote_id=quote_id,
-        message=message,
-    )
-    return {"status": "sent", "customer_id": customer_id, "quote_id": quote_id}
+    """Send the single follow-up for a quote the customer hasn't answered."""
+    return _run(_follow_up(customer_id, quote_id))
 
 
 @celery_app.task
 def daily_follow_ups():
-    """Check for stale quotes and send follow-ups."""
-    import asyncio
-    stale = asyncio.run(conversation_mgr.get_stale_conversations(hours=48))
-    for conv in stale:
-        if conv.quote_id and conv.stage == ConversationStage.QUOTE_SENT:
-            send_follow_up.delay(conv.customer_id, conv.quote_id)
-    return {"follow_ups_sent": len(stale)}
+    """Queue follow-ups for quotes unanswered for 48 hours."""
+    stale = _run(conversation_mgr.get_stale_conversations(hours=48))
+    due = [c for c in stale if c.quote_id and c.stage == ConversationStage.QUOTE_SENT]
+    for conv in due:
+        send_follow_up.delay(conv.customer_id, conv.quote_id)
+    return {"follow_ups_queued": len(due)}

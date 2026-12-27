@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Your quote</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,'Segoe UI',Arial,sans-serif;background:#f3f5f8;color:#17202e;line-height:1.5;padding:24px 16px}
+  main{max-width:520px;margin:0 auto;background:#fff;border:1px solid #dde3ec;border-radius:14px;padding:28px 24px}
+  .company{font-weight:700;font-size:1.05rem}
+  .muted{color:#5b6880;font-size:.9rem}
+  h1{font-size:1.5rem;line-height:1.25;margin:22px 0 6px}
+  ul{margin:14px 0 0 20px}
+  .description{white-space:pre-wrap;margin-top:8px}
+  dl{margin:22px 0;border-top:1px solid #dde3ec}
+  dl div{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid #dde3ec}
+  .total{font-weight:700;font-size:1.25rem}
+  button{width:100%;padding:15px;border:0;border-radius:10px;background:#1d5fd1;color:#fff;font-size:1.05rem;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.6}
+  #message{margin-top:14px;font-weight:600}
+  .terms{margin-top:20px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<main id="page"><p class="muted">Loading your quote…</p></main>
+<script>
+const page = document.getElementById('page');
+const money = n => Number(n).toLocaleString('en-US',{style:'currency',currency:'USD'});
+// textContent only: names and descriptions are typed by people we don't control.
+const add = (parent, tag, text, cls) => {
+  const n = document.createElement(tag);
+  if(text!=null) n.textContent = text;
+  if(cls) n.className = cls;
+  parent.appendChild(n); return n;
+};
+const fail = text => { page.replaceChildren(); add(page,'p',text); };
+
+async function load(){
+  const r = await fetch(location.pathname,{headers:{Accept:'application/json'}});
+  if(!r.ok) return fail(r.status===404 ? "This quote link isn't valid anymore. Please contact the business for a new one."
+                                       : "We couldn't load your quote. Please try again in a few minutes.");
+  const {quote:d, approvable, status} = await r.json();
+  document.title = `Quote from ${d.company.name}`;
+  page.replaceChildren();
+  add(page,'p',d.company.name,'company');
+  const contact = [d.company.phone, d.company.email, d.company.license_number && `License ${d.company.license_number}`].filter(Boolean);
+  if(contact.length) add(page,'p',contact.join(' · '),'muted');
+  add(page,'h1',d.quote.title);
+  add(page,'p',[d.customer.name && `For ${d.customer.name}`, d.quote.valid_until && `valid until ${new Date(d.quote.valid_until+'Z').toLocaleDateString()}`].filter(Boolean).join(', '),'muted');
+  if(d.quote.description) add(page,'p',d.quote.description,'description');
+  const list = add(page,'ul'); d.items.forEach(i=>add(list,'li',i));
+  const dl = add(page,'dl');
+  [['Price',d.totals.recommended_price],['Tax',d.totals.tax_amount],['Total',d.totals.total_with_tax]].forEach(([k,v])=>{
+    const row = add(dl,'div',null,k==='Total'?'total':''); add(row,'dt',k); add(row,'dd',money(v));
+  });
+  if(approvable){
+    const b = add(page,'button',`Approve ${money(d.totals.total_with_tax)}`);
+    const msg = add(page,'p','',''); msg.id='message'; msg.setAttribute('role','status');
+    b.onclick = async ()=>{
+      b.disabled = true;
+      try{
+        const res = await fetch(location.pathname.replace(/\/$/,'')+'/approve',{method:'POST'});
+        if(!res.ok) throw 0;
+        b.remove(); msg.textContent = `Approved. ${d.company.name} will contact you to set a time.`;
+      }catch{ b.disabled = false; msg.textContent = "That didn't go through. Please try again."; }
+    };
+  } else {
+    const m = add(page,'p',status==='accepted' ? `Approved. ${d.company.name} will contact you to set a time.`
+                                               : 'This quote is no longer open. Please contact the business.');
+    m.id='message';
+  }
+  if(d.quote.terms) add(page,'p',d.quote.terms,'muted terms');
+}
+load().catch(()=>fail("We couldn't load your quote. Please check your connection and try again."));
+</script>
+</body>
+</html>
