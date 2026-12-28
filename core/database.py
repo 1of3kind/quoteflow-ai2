@@ -144,6 +144,20 @@ class PhotoModel(Base):
     conversation = relationship("ConversationModel", back_populates="photos")
 
 
+class PhotoQuoteJobModel(Base):
+    __tablename__ = "photo_quote_jobs"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    conversation_id = Column(String, ForeignKey("conversations.id"), nullable=False, index=True)
+    organization_id = Column(String(36), ForeignKey("organizations.id"), nullable=False)
+    trade = Column(String, nullable=False)
+    source = Column(String(16), nullable=False)
+    photos = Column(JSON, nullable=False, default=list)
+    quote_id = Column(String, ForeignKey("quotes.quote_id"), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    closed_at = Column(DateTime, nullable=True)  # gave up; later photos start afresh
+
+
 class QuoteModel(Base):
     __tablename__ = "quotes"
 
