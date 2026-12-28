@@ -1,0 +1,52 @@
+"""Durable photo batches. One contact's unsent job owns at most one draft.
+
+The database row lock, not Celery task identity, serializes duplicate deliveries.
+Provider payloads live in the database; the broker carries only the job ID.
+"""
+from datetime import datetime
+import uuid
+
+from sqlalchemy import select
+
+from core import database as db
+from core.database import ConversationModel, PhotoQuoteJobModel, QuoteModel
+
+PHOTO_BATCH_SECONDS = 60
+MAX_JOB_PHOTOS = 10
+MAX_JOB_PAYLOAD = 28 * 1024 * 1024  # up to 20 MB of base64-encoded email images
+
+
+async def add_job_photos(customer_id, organization_id, trade, photos, source):
+    """Persist photos and return the active job ID. Caller queues it after commit."""
+    async with db.AsyncSessionLocal() as session:
+        # Stable parent row serializes simultaneous messages, including first batch.
+        conv = (await session.execute(select(ConversationModel).where(
+            ConversationModel.id == customer_id,
+            ConversationModel.organization_id == organization_id,
+        ).with_for_update())).scalar_one()
+        job = (await session.execute(select(PhotoQuoteJobModel).where(
+            PhotoQuoteJobModel.conversation_id == customer_id
+        ).order_by(PhotoQuoteJobModel.created_at.desc()).limit(1)
+            .with_for_update())).scalar_one_or_none()
+        if job and job.quote_id:
+            quote = await session.get(QuoteModel, job.quote_id)
+            if not quote or quote.status != "draft":
+                job = None  # a sent/closed quote is a different job
+        if job is None:
+            job = PhotoQuoteJobModel(
+                id=str(uuid.uuid4()), conversation_id=customer_id,
+                organization_id=organization_id, trade=trade, source=source,
+                photos=[], created_at=datetime.utcnow())
+            session.add(job)
+        if job.source != source:
+            raise ValueError("Photo source does not match job")
+        merged = list(dict.fromkeys([*(job.photos or []), *photos]))
+        if len(merged) > MAX_JOB_PHOTOS or sum(map(len, merged)) > MAX_JOB_PAYLOAD:
+            raise ValueError("A job supports up to 10 photos and 20 MB of email images")
+        changed = merged != job.photos
+        job.photos = merged
+        conv.last_activity = datetime.utcnow()
+        if not job.quote_id:
+            conv.stage = "photo_received"
+        await session.commit()
+        return job.id, job.quote_id if changed else None

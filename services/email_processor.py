@@ -1,6 +1,12 @@
 """Email handler for receiving photos and sending quotes via SendGrid."""
 
 import html
+import base64
+import json
+from email.utils import parseaddr
+from fastapi import HTTPException
+from starlette.datastructures import UploadFile
+from services.email_media import MAX_EMAIL_BYTES, IMAGE_TYPES
 import os
 import logging
 import re
@@ -31,13 +37,60 @@ class EmailProcessor:
         self.sendgrid_key = os.getenv("SENDGRID_API_KEY", "")
         self.webhook_secret = os.getenv("EMAIL_WEBHOOK_SECRET", "")
 
+    async def read_inbound(self, request):
+        """Accept SendGrid multipart files and the existing JSON URL adapter."""
+        # Bound the whole request before the multipart parser spools uploads.
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 28 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Email request exceeds 28 MB")
+        request._body = bytes(raw)
+        if request.headers.get("content-type", "").startswith("multipart/form-data"):
+            form = await request.form(max_files=10, max_fields=100)
+            payload = {key: value for key, value in form.items() if not isinstance(value, UploadFile)}
+            attachments, total = [], 0
+            try:
+                for _, upload in form.multi_items():
+                    if not isinstance(upload, UploadFile):
+                        continue
+                    if upload.content_type not in IMAGE_TYPES:
+                        continue
+                    content = await upload.read(MAX_EMAIL_BYTES + 1)
+                    total += len(content)
+                    if total > MAX_EMAIL_BYTES:
+                        raise HTTPException(status_code=413, detail="Email images exceed 20 MB")
+                    if content:
+                        attachments.append({"content_type": upload.content_type,
+                            "url": f"data:{upload.content_type};base64," +
+                                   base64.b64encode(content).decode("ascii")})
+            finally:
+                await form.close()
+            payload["attachments"] = 0
+            payload["_images"] = attachments
+            return payload
+        try:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError()
+            payload.pop("_images", None)
+            return payload
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail="Expected email JSON object") from exc
+
     def parse_inbound(self, payload: dict) -> EmailMessage:
         headers = payload.get("headers", "")
         from_match = re.search(r'From: (.+)', headers)
         to_match = re.search(r'To: (.+)', headers)
 
-        attachments = []
-        for i in range(int(payload.get("attachments", 0))):
+        attachments = list(payload.get("_images", []))
+        try:
+            count = int(payload.get("attachments", 0))
+            if not 0 <= count <= 10:
+                raise ValueError()
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Expected 0 to 10 attachments") from exc
+        for i in range(count if not attachments else 0):
             att = {
                 "filename": payload.get(f"attachment{i+1}", f"attachment_{i+1}"),
                 "url": payload.get(f"attachment{i+1}_url", ""),
@@ -46,8 +99,8 @@ class EmailProcessor:
             attachments.append(att)
 
         return EmailMessage(
-            from_email=from_match.group(1) if from_match else payload.get("from", ""),
-            to_email=to_match.group(1) if to_match else payload.get("to", ""),
+            from_email=parseaddr(from_match.group(1) if from_match else payload.get("from", ""))[1].lower(),
+            to_email=parseaddr(to_match.group(1) if to_match else payload.get("to", ""))[1].lower(),
             subject=payload.get("subject", ""),
             body_text=payload.get("text", ""),
             body_html=payload.get("html", None),

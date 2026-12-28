@@ -12,6 +12,7 @@ import logging
 import secrets
 import tempfile
 from datetime import datetime, timedelta
+from contextlib import asynccontextmanager
 from typing import List, Optional
 
 import httpx
@@ -61,15 +62,26 @@ _TRADE_SKILL_LEVEL = {
 _FALLBACK_RATE = {"junior": 25.0, "standard": 45.0, "master": 68.0}
 
 
+@asynccontextmanager
+async def _quote_session(existing=None):
+    from core import database
+    if existing is not None:
+        yield existing
+    else:
+        async with database.AsyncSessionLocal() as session:
+            yield session
+            await session.commit()
+
+
 async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
                                      phone: Optional[str] = None,
-                                     email: Optional[str] = None) -> dict:
+                                     email: Optional[str] = None, session=None) -> dict:
     """Build a PricingInput from the org's settings + skill rates and the
     image analysis, compute it with the authoritative engine, and persist
     the quote as a DRAFT. A photo gives a rough labor estimate and no
     materials, so the contractor completes it before a customer sees a price."""
     from core.database import (
-        AsyncSessionLocal, OrganizationModel, SkillRateModel, QuoteModel,
+        OrganizationModel, SkillRateModel, QuoteModel,
     )
     from core.pricing_engine import PricingInput, LaborLine, compute
     from sqlalchemy import select
@@ -83,7 +95,7 @@ async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
     settings = {}
     org = None
 
-    async with AsyncSessionLocal() as session:
+    async with _quote_session(session) as session:
         rate = _FALLBACK_RATE[skill_level]
         if organization_id:
             org = await session.get(OrganizationModel, organization_id)
@@ -140,7 +152,7 @@ async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
 
         from payments.billing import get_billing_service
         await get_billing_service().record_quote_usage(session, organization_id)
-        await session.commit()
+        await session.flush()
 
     return {"quote_id": quote_id, "total": result.total_with_tax,
             "customer_name": customer.name}
@@ -217,7 +229,7 @@ def _download_photo(url: str) -> str:
 
 
 async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], trade: str,
-                                   organization_id: str) -> dict:
+                                   organization_id: str, session=None, defer_followthrough=False) -> dict:
     """Analyze photos, draft a quote, and hand it to the contractor."""
     from core import database
     from payments.billing import get_billing_service
@@ -227,12 +239,13 @@ async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], tra
     email = conv.customer_email if conv else None
     who = phone or email or "A customer"
 
-    async with database.AsyncSessionLocal() as session:
-        allowance = await get_billing_service().check_quote_allowance(session, organization_id)
-        await session.commit()
+    async with _quote_session(session) as allowance_session:
+        allowance = await get_billing_service().check_quote_allowance(allowance_session, organization_id)
 
     problem = analysis = None
-    if not allowance["allowed"]:
+    if not photo_paths:
+        problem = "The photos couldn't be read."
+    elif not allowance["allowed"]:
         problem = "Your plan doesn't allow more quotes right now."
     else:
         api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -252,7 +265,17 @@ async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], tra
                 "Please contact them and create the quote yourself.")
         return {"status": "needs_contractor", "reason": problem, "customer_id": customer_id}
 
-    draft = await _engine_quote_for_analysis(organization_id, trade, analysis, phone, email)
+    draft = await _engine_quote_for_analysis(organization_id, trade, analysis, phone, email, session)
+    if defer_followthrough:
+        return {"status": "draft", **draft, "customer_id": customer_id,
+                "organization_id": organization_id}
+    await _draft_followthrough(customer_id, organization_id, trade, draft)
+    return {"status": "draft", **draft, "customer_id": customer_id,
+            "organization_id": organization_id}
+
+
+async def _draft_followthrough(customer_id, organization_id, trade, draft):
+    from core import database
     # The quote is saved. A failed alert must not trigger a retry and a duplicate.
     try:
         await conversation_mgr.set_quote_id(customer_id, draft["quote_id"])
@@ -264,8 +287,6 @@ async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], tra
                 "Add materials, check the hours, then send it from Quotes.")
     except Exception as e:
         logger.error("Draft %s saved but follow-through failed: %s", draft["quote_id"], e)
-    return {"status": "draft", "quote_id": draft["quote_id"], "total": draft["total"],
-            "customer_id": customer_id, "organization_id": organization_id}
 
 
 @celery_app.task(bind=True, max_retries=2)
@@ -283,7 +304,7 @@ def process_photos_and_quote(self, customer_id: str, photo_urls: List[str], trad
             raise self.retry(countdown=30)
         # Out of retries with no photos: the unreadable-photo path tells the owner.
         return _run(_draft_quote_from_photos(
-            customer_id, photo_paths or ["missing"], trade, organization_id))
+            customer_id, photo_paths, trade, organization_id))
     except Retry:
         raise
     except Exception as e:
@@ -338,3 +359,64 @@ def daily_follow_ups():
     for conv in due:
         send_follow_up.delay(conv.customer_id, conv.quote_id)
     return {"follow_ups_queued": len(due)}
+
+
+
+async def _process_photo_job(job_id):
+    from core import database
+    from core.database import PhotoQuoteJobModel
+    from services.email_media import download_email_photo
+    from sqlalchemy import select
+
+    paths = []
+    try:
+        async with database.AsyncSessionLocal() as session:
+            # Lock through analysis and quote+usage persistence. A redelivery waits,
+            # then sees quote_id; a crash rolls back both quote and job assignment.
+            job = (await session.execute(select(PhotoQuoteJobModel).where(
+                PhotoQuoteJobModel.id == job_id).with_for_update())).scalar_one_or_none()
+            if not job or job.quote_id:
+                return {"status": "skipped", "reason": "job missing or already drafted"}
+            downloader = download_email_photo if job.source == "email" else _download_photo
+            for value in job.photos:
+                # Don't persist a partial analysis when one of a batch fails.
+                paths.append(await asyncio.to_thread(downloader, value))
+            result = await _draft_quote_from_photos(
+                job.conversation_id, paths, job.trade, job.organization_id,
+                session=session, defer_followthrough=True)
+            if result["status"] == "draft":
+                job.quote_id = result["quote_id"]
+            await session.commit()
+            customer_id, organization_id, trade = job.conversation_id, job.organization_id, job.trade
+        if result["status"] == "draft":
+            await _draft_followthrough(customer_id, organization_id, trade, result)
+        return result
+    finally:
+        for path in paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+@celery_app.task(bind=True, max_retries=2)
+def process_photo_job(self, job_id):
+    try:
+        return _run(_process_photo_job(job_id))
+    except Exception:
+        logger.exception("Photo job %s failed", job_id)
+        if self.request.retries < self.max_retries:
+            raise self.retry(countdown=60)
+        _run(_photo_job_failed(job_id))
+        return {"status": "needs_contractor", "job_id": job_id}
+
+
+async def _photo_job_failed(job_id):
+    from core import database
+    from core.database import PhotoQuoteJobModel
+    async with database.AsyncSessionLocal() as session:
+        job = await session.get(PhotoQuoteJobModel, job_id)
+        if job and not job.quote_id:
+            await notify_owner(session, job.organization_id, "Photo request needs your help",
+                "The photos couldn't be processed. Please contact the customer and create "
+                "the quote yourself. No price has been sent.")

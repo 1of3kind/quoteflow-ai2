@@ -23,7 +23,9 @@ from core.observability import configure_logging, observability_middleware, inst
 from services.sms_handler import SMSHandler
 from services.email_processor import EmailProcessor
 from services.voice_handler import VoiceHandler
-from workers.celery_tasks import process_photos_and_quote
+from workers.celery_tasks import process_photo_job
+from services.photo_jobs import add_job_photos, PHOTO_BATCH_SECONDS
+from services.quote_delivery import notify_owner
 
 from api.routes import (
     auth_router, org_router, quotes_router,
@@ -153,6 +155,23 @@ async def resolve_sms_tenant(session, to_number: str):
     return org.id, row
 
 
+async def _queue_photo_job(customer_id, organization_id, trade, photos, source):
+    from core import database
+    try:
+        job_id, existing_quote = await add_job_photos(
+            customer_id, organization_id, trade, photos, source)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    process_photo_job.apply_async(args=[job_id], countdown=PHOTO_BATCH_SECONDS)
+    if existing_quote:
+        # Never silently replace a draft the contractor may already be editing.
+        async with database.AsyncSessionLocal() as session:
+            await notify_owner(session, organization_id, "More job photos received",
+                f"More photos arrived for draft {existing_quote}. No second quote was created "
+                "and your draft has not been overwritten. Please review the customer's "
+                "original messages before sending it.")
+
+
 @app.post("/webhook/sms")
 async def webhook_sms(request: Request):
     """Handle incoming SMS with photos from customers.
@@ -192,20 +211,19 @@ async def webhook_sms(request: Request):
     trades = ["landscaping", "roofing", "plumbing", "autobody", "electrical"]
     if body in trades and conv.stage == ConversationStage.GREETING:
         await app.state.conversations.set_trade(customer_id, body)
+        conv.trade = body
         await app.state.conversations.update_stage(customer_id, ConversationStage.TRADE_SELECT)
 
         from config.pricing_configs import get_trade_config
         config = get_trade_config(body)
         required = ", ".join(config.required_photos)
 
-        response_text = get_response("trade_select", required_photos=required)
-        return _twiml(response_text)
+        if not media_urls:
+            response_text = get_response("trade_select", required_photos=required)
+            return _twiml(response_text)
 
     if media_urls and conv.trade:
-        await app.state.conversations.add_photos(customer_id, media_urls)
-        await app.state.conversations.update_stage(customer_id, ConversationStage.PHOTO_RECEIVED)
-        process_photos_and_quote.delay(customer_id, media_urls, conv.trade,
-                                       organization_id=organization_id)
+        await _queue_photo_job(customer_id, organization_id, conv.trade, media_urls, "sms")
 
         response_text = get_response("analyzing")
         return _twiml(response_text)
@@ -248,7 +266,7 @@ async def webhook_email(request: Request):
     from sqlalchemy import select
 
     await verify_email_webhook(request)
-    payload = await request.json()
+    payload = await app.state.email.read_inbound(request)
     email = app.state.email.parse_inbound(payload)
 
     # Recipient = an organization's inbound address (To / Cc / recipient)
@@ -275,6 +293,8 @@ async def webhook_email(request: Request):
                        recipients=",".join(candidates)[:120])
         return {"status": "ignored", "reason": "unmapped_recipient"}
 
+    if not email.from_email or "@" not in email.from_email:
+        raise HTTPException(status_code=422, detail="A valid sender address is required")
     customer_id = f"email:{organization_id}:{email.from_email}"
     conv = await app.state.conversations.get_or_create(
         customer_id=customer_id,
@@ -288,13 +308,13 @@ async def webhook_email(request: Request):
 
     if detected_trade and not conv.trade:
         await app.state.conversations.set_trade(customer_id, detected_trade)
+        conv.trade = detected_trade
         await app.state.conversations.update_stage(customer_id, ConversationStage.TRADE_SELECT)
 
-    photo_urls = [att["url"] for att in email.attachments if "image" in att.get("content_type", "")]
+    photo_urls = [att["url"] for att in email.attachments
+                  if att.get("url") and att.get("content_type", "").startswith("image/")]
     if photo_urls and conv.trade:
-        await app.state.conversations.add_photos(customer_id, photo_urls)
-        process_photos_and_quote.delay(customer_id, photo_urls, conv.trade,
-                                       organization_id=organization_id)
+        await _queue_photo_job(customer_id, organization_id, conv.trade, photo_urls, "email")
 
         await app.state.email.send_quote_email(
             email.from_email,
