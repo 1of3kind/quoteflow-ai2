@@ -417,6 +417,8 @@ async def _photo_job_failed(job_id):
     async with database.AsyncSessionLocal() as session:
         job = await session.get(PhotoQuoteJobModel, job_id)
         if job and not job.quote_id:
+            job.closed_at = datetime.utcnow()
+            await session.commit()
             await notify_owner(session, job.organization_id, "Photo request needs your help",
                 "The photos couldn't be processed. Please contact the customer and create "
                 "the quote yourself. No price has been sent.")

@@ -34,7 +34,8 @@ existing behavior (no quote); this PR does not add an email trade-selection bot.
 
 ## Split texts and job lifecycle
 
-- Each org/contact/channel has one pending/unsent photo job.
+- Each org/contact/channel has one pending/unsent photo job, for up to 24 hours.
+  After that, or if the job's photos could not be processed, new photos start a new job.
 - Each arrival queues a task with a 60-second collection delay. The first task
   analyzes all photos committed when it starts. Duplicate tasks and retries
   serialize on the durable job row in PostgreSQL.

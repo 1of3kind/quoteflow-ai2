@@ -155,6 +155,7 @@ class PhotoQuoteJobModel(Base):
     photos = Column(JSON, nullable=False, default=list)
     quote_id = Column(String, ForeignKey("quotes.quote_id"), nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    closed_at = Column(DateTime, nullable=True)  # gave up; later photos start afresh
 
 
 class QuoteModel(Base):

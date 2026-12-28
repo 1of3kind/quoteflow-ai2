@@ -3,7 +3,7 @@
 The database row lock, not Celery task identity, serializes duplicate deliveries.
 Provider payloads live in the database; the broker carries only the job ID.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 import uuid
 
 from sqlalchemy import select
@@ -13,6 +13,7 @@ from core.database import ConversationModel, PhotoQuoteJobModel, QuoteModel
 
 PHOTO_BATCH_SECONDS = 60
 MAX_JOB_PHOTOS = 10
+JOB_WINDOW = timedelta(hours=24)  # photos after this are a new job
 MAX_JOB_PAYLOAD = 28 * 1024 * 1024  # up to 20 MB of base64-encoded email images
 
 
@@ -28,6 +29,8 @@ async def add_job_photos(customer_id, organization_id, trade, photos, source):
             PhotoQuoteJobModel.conversation_id == customer_id
         ).order_by(PhotoQuoteJobModel.created_at.desc()).limit(1)
             .with_for_update())).scalar_one_or_none()
+        if job and (job.closed_at or datetime.utcnow() - job.created_at > JOB_WINDOW):
+            job = None  # a failed or old job must not swallow a new request
         if job and job.quote_id:
             quote = await session.get(QuoteModel, job.quote_id)
             if not quote or quote.status != "draft":

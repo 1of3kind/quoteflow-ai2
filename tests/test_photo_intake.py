@@ -314,3 +314,38 @@ async def test_split_texts_one_draft_and_duplicate_task_is_safe(client, org_a, o
     async with db.AsyncSessionLocal() as session:
         quotes = (await session.execute(db.select(QuoteModel))).scalars().all()
         assert len(quotes) == 1 and quotes[0].status == "draft"
+
+
+async def test_failed_job_does_not_swallow_later_photos(client, org_a, outbox):
+    cid, job_id = await _job(org_a)
+    await tasks._photo_job_failed(job_id)
+    fresh, existing = await add_job_photos(
+        cid, org_a["org_id"], "roofing", ["https://api.twilio.com/two"], "sms")
+    assert fresh != job_id and existing is None
+    async with db.AsyncSessionLocal() as session:
+        job = await session.get(db.PhotoQuoteJobModel, fresh)
+        assert job.photos == ["https://api.twilio.com/two"]
+
+
+async def test_old_unsent_draft_does_not_swallow_a_new_job(client, org_a, outbox):
+    from datetime import timedelta
+    cid, job_id = await _job(org_a)
+    with mock.patch.object(tasks, "_download_photo", return_value="/tmp/intake-fixture.jpg"):
+        assert (await _run_job(job_id))[0]["status"] == "draft"
+    async with db.AsyncSessionLocal() as session:
+        job = await session.get(db.PhotoQuoteJobModel, job_id)
+        job.created_at -= timedelta(hours=25)
+        await session.commit()
+    fresh, existing = await add_job_photos(
+        cid, org_a["org_id"], "roofing", ["https://api.twilio.com/two"], "sms")
+    assert fresh != job_id and existing is None
+
+
+async def test_too_many_photos_alerts_owner(client, org_a, outbox):
+    from fastapi import HTTPException
+    from api.main import _queue_photo_job
+    cid, _ = await _job(org_a)
+    with pytest.raises(HTTPException):
+        await _queue_photo_job(cid, org_a["org_id"], "roofing",
+                               [f"https://api.twilio.com/x{i}" for i in range(10)], "sms")
+    assert any("more photos than one quote" in m[2] for m in outbox)

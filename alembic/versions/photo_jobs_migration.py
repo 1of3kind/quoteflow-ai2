@@ -21,7 +21,8 @@ def upgrade():
         sa.Column("source", sa.String(16), nullable=False),
         sa.Column("photos", sa.JSON(), nullable=False),
         sa.Column("quote_id", sa.String(), sa.ForeignKey("quotes.quote_id")),
-        sa.Column("created_at", sa.DateTime(), nullable=False))
+        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("closed_at", sa.DateTime()))
     op.create_index("ix_photo_quote_jobs_conversation_id", "photo_quote_jobs", ["conversation_id"])
 
 

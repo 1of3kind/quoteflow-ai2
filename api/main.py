@@ -161,6 +161,10 @@ async def _queue_photo_job(customer_id, organization_id, trade, photos, source):
         job_id, existing_quote = await add_job_photos(
             customer_id, organization_id, trade, photos, source)
     except ValueError as exc:
+        async with database.AsyncSessionLocal() as session:
+            await notify_owner(session, organization_id, "Some job photos weren't added",
+                "A customer sent more photos than one quote can hold. "
+                "Please check their original messages before sending the quote.")
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     process_photo_job.apply_async(args=[job_id], countdown=PHOTO_BATCH_SECONDS)
     if existing_quote:
