@@ -429,12 +429,54 @@ RENDER.quotes = async ()=>{
       <td><span class="pill ${q.status==='accepted'?'ok':q.status==='sent'?'warn':''}">${esc(q.status)}</span></td>
       <td>
         <button class="btn" onclick="quoteAction('explain','${q.quote_id}')">Why?</button>
-        ${q.status==='draft'?`<button class="btn" onclick="quoteAction('send','${q.quote_id}')">Send</button>`:''}
+        ${q.status==='draft'?`<button class="btn" onclick="editDraft('${q.quote_id}')">${q.photo_analysis?'Check photos quote':'Edit'}</button>
+          <button class="btn primary" onclick="quoteAction('send','${q.quote_id}')">Send</button>`:''}
         ${q.status==='sent'?`<button class="btn primary" onclick="quoteAction('accept','${q.quote_id}')">Accept</button>`:''}
         ${q.status==='accepted'?`<button class="btn" onclick="quoteAction('materials','${q.quote_id}')">Order materials</button>`:''}
       </td></tr>`).join('')+`</table>`
     :`<p class="muted">No quotes yet — create one above or use the Assistant.</p>`));
   pane.appendChild(table);
+};
+
+window.editDraft = async (id)=>{
+  try{
+    const q = await api(`/quotes/${id}`);
+    const input = q.engine_input, photo = q.photo_analysis;
+    const pane = $('#tab-quotes');
+    pane.querySelector('#draft-editor')?.remove();
+    const box = el('div',{class:'panel',id:'draft-editor'},`<h3>Edit draft for ${esc(q.customer_name||'customer')}</h3>
+      ${photo?`<p class="muted">From photos: ${esc(photo.notes||'no notes')} Seen: ${esc((photo.materials_visible||[]).join(', ')||'nothing listed')}. Check the hours and add materials before sending.</p>`:''}
+      <div class="row"><div><label>Job title</label><input id="d-title" value="${esc(q.title||'')}"></div></div>
+      <div id="d-labor"></div><div id="d-mats"></div>
+      <button class="btn" id="d-add">Add material</button>
+      <button class="btn primary" id="d-save">Save and reprice</button>`);
+    const labor = box.querySelector('#d-labor'), mats = box.querySelector('#d-mats');
+    input.labor_lines.forEach(l=>{
+      const row = el('div',{class:'row'},`<div><label>${esc(l.skill_name)}: workers</label><input class="w" type="number" min="1" value="${+l.workers}"></div>
+        <div><label>Hours</label><input class="h" type="number" min="0" step="0.5" value="${+l.hours}"></div>
+        <div><label>Rate per hour</label><input class="r" type="number" min="0" step="0.01" value="${+l.hourly_rate}"></div>`);
+      row.line = l; labor.appendChild(row);
+    });
+    const addMat = (m={})=>mats.appendChild(el('div',{class:'row'},`<div><label>Material</label><input class="n" value="${esc(m.name||'')}"></div>
+        <div><label>Unit cost</label><input class="c" type="number" min="0" step="0.01" value="${+m.unit_cost||0}"></div>
+        <div><label>Quantity</label><input class="q" type="number" min="0" step="any" value="${m.quantity??1}"></div>`));
+    (input.material_lines||[]).forEach(addMat);
+    if(!(input.material_lines||[]).length) addMat();
+    box.querySelector('#d-add').onclick = ()=>addMat();
+    box.querySelector('#d-save').onclick = async ()=>{
+      try{
+        const d = await api(`/quotes/${id}`,{method:'PATCH',body:{
+          title: box.querySelector('#d-title').value.trim() || q.title,
+          labor_lines: [...labor.children].map(x=>({skill_name:x.line.skill_name, skill_level:x.line.skill_level,
+            workers:+x.querySelector('.w').value, hours:+x.querySelector('.h').value, hourly_rate:+x.querySelector('.r').value})),
+          material_lines: [...mats.children].filter(x=>x.querySelector('.n').value.trim()).map(x=>({
+            name:x.querySelector('.n').value.trim(), unit_cost:+x.querySelector('.c').value, quantity:+x.querySelector('.q').value}))}});
+        showBanner(`Draft saved. New total ${money(d.total)} with tax`, true);
+        switchTab('quotes');
+      }catch(err){ showBanner(err.message) }
+    };
+    pane.prepend(box); window.scrollTo(0,0);
+  }catch(err){ showBanner(err.message) }
 };
 
 window.quoteAction = async (action, id)=>{
@@ -443,7 +485,14 @@ window.quoteAction = async (action, id)=>{
       const d = await api(`/quotes/${id}/explain`);
       alert(d.narrative + '\n\n' + d.explanation); return;
     }
-    if(action==='send'){ await api(`/quotes/${id}/send`,{method:'POST'}); showBanner('Quote sent', true); }
+    if(action==='send'){
+      const q = await api(`/quotes/${id}`);
+      if(q.photo_analysis && !(q.result.material_lines||[]).length
+         && !confirm(`This price (${money(q.total)}) came from photos and has no materials in it. Send it anyway?`)) return;
+      const d = await api(`/quotes/${id}/send`,{method:'POST'});
+      if(d.delivery.delivered) showBanner(`Quote sent by ${[d.delivery.sms&&'text',d.delivery.email&&'email'].filter(Boolean).join(' and ')}`, true);
+      else prompt("We couldn't text or email this customer. Copy this link and send it to them:", d.approval_url);
+    }
     if(action==='accept'){ await api(`/quotes/${id}/accept`,{method:'POST'}); showBanner('Quote accepted — job created', true); }
     if(action==='materials'){
       const d = await api(`/quotes/${id}/materials-order`,{method:'POST'});

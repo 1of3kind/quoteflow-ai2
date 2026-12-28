@@ -27,13 +27,13 @@ class SMSHandler:
             logger.info("Twilio credentials not configured — SMS/MMS client running in simulation mode")
         self.from_number = os.getenv("TWILIO_PHONE_NUMBER", "+1234567890")
 
-    def send_text(self, to: str, body: str) -> dict:
+    def send_text(self, to: str, body: str, from_number: Optional[str] = None) -> dict:
         if not self.client:
             logger.warning(f"SMS send skipped (no Twilio client configured): {to}")
             return {"status": "skipped_no_credentials", "to": to}
         try:
             msg = self.client.messages.create(
-                body=body, from_=self.from_number, to=to,
+                body=body, from_=from_number or self.from_number, to=to,
             )
             return {"sid": msg.sid, "status": msg.status, "to": to}
         except Exception as e:

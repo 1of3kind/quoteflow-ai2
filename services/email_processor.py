@@ -1,5 +1,6 @@
 """Email handler for receiving photos and sending quotes via SendGrid."""
 
+import html
 import os
 import logging
 import re
@@ -54,7 +55,8 @@ class EmailProcessor:
             received_at=datetime.utcnow().isoformat(),
         )
 
-    async def send_quote_email(self, to: str, subject: str, quote_text: str, quote_id: str) -> bool:
+    async def send_quote_email(self, to: str, subject: str, quote_text: str, quote_id: str,
+                               sender_name: Optional[str] = None) -> bool:
         if not self.sendgrid_key:
             logger.warning("No SendGrid API key configured")
             return False
@@ -66,11 +68,14 @@ class EmailProcessor:
         }
         payload = {
             "personalizations": [{"to": [{"email": to}]}],
-            "from": {"email": "quotes@ezflow.ai", "name": "E-ZFlow"},
+            "from": {"email": os.getenv("EMAIL_FROM", "no-reply@ezflow.local"),
+                     "name": sender_name or os.getenv("BUSINESS_NAME", "E-ZFlow")},
             "subject": subject,
             "content": [
                 {"type": "text/plain", "value": quote_text},
-                {"type": "text/html", "value": f"<pre>{quote_text}</pre><p>Reply to this email to accept or ask questions.</p>"},
+                {"type": "text/html", "value": "<p>" + re.sub(
+                    r"(https?://[^\s<]+)", r'<a href="\1">\1</a>',
+                    html.escape(quote_text)).replace("\n", "<br>") + "</p>"},
             ],
         }
         async with httpx.AsyncClient() as client:

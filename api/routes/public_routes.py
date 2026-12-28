@@ -17,15 +17,22 @@ exists.
 
 import logging
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.auth import RateLimiter, client_ip, token_digest
 from core.database import get_session, QuoteModel
 from core.observability import security_event
-from api.routes.quotes_routes import build_quote_document, _accept_quote_for_customer
+from api.routes.quotes_routes import (
+    build_quote_document, customer_view, _accept_quote_for_customer,
+)
 
 logger = logging.getLogger("api.public")
+
+QUOTE_PAGE = Path(__file__).resolve().parents[2] / "frontend" / "static" / "quote.html"
 
 router = APIRouter(prefix="/q", tags=["public-approval"])
 
@@ -55,11 +62,16 @@ async def _get_valid_quote(session: AsyncSession, quote_id: str, token: str) -> 
 @router.get("/{quote_id}/{token}")
 async def view_quote(quote_id: str, token: str, request: Request,
                      session: AsyncSession = Depends(get_session)):
-    """Customer view of the quote — same document the business sent."""
+    """What the customer opens: a page in a browser, JSON for that page."""
     _guard(request)
+    headers = {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "Vary": "Accept"}
+    if "text/html" in request.headers.get("accept", ""):
+        # The page fetches this same URL as JSON, which checks the token.
+        return FileResponse(QUOTE_PAGE, media_type="text/html", headers=headers)
     q = await _get_valid_quote(session, quote_id, token)
     document = await build_quote_document(session, q)
-    return {"quote": document, "approvable": q.status == "sent"}
+    return JSONResponse({"quote": customer_view(document), "status": q.status,
+                         "approvable": q.status == "sent"}, headers=headers)
 
 
 @router.post("/{quote_id}/{token}/approve")

@@ -169,6 +169,7 @@ def _quote_out(q: QuoteModel, customer_name: str | None = None) -> dict:
         "valid_days": q.valid_days,
         "expires_at": q.expires_at.isoformat() if q.expires_at else None,
         "job_id": q.job_id,
+        "photo_analysis": (q.breakdown or {}).get("photo_analysis"),
         "created_at": q.created_at.isoformat(),
     }
 
@@ -211,7 +212,51 @@ async def get_quote(quote_id: str,
     q = await scoped_or_404(session, QuoteModel, quote_id, ctx, "Quote")
     out = await _wrap(q, session)
     out["result"] = q.engine_result
+    out["engine_input"] = q.engine_input
     return out
+
+
+class UpdateDraftIn(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    labor_lines: list[LaborLineIn]
+    material_lines: list[MaterialLineIn] = Field(default_factory=list)
+
+
+@router.patch("/{quote_id}")
+async def update_draft(quote_id: str, body: UpdateDraftIn,
+                       ctx: AuthContext = Depends(require_permission("quotes:write")),
+                       session: AsyncSession = Depends(get_session)):
+    """Correct a draft's labor and materials, and reprice it with the same
+    overhead, margin and tax it was created with."""
+    q = await scoped_or_404(session, QuoteModel, quote_id, ctx, "Quote")
+    if q.status != "draft":
+        raise HTTPException(status_code=409, detail="Only draft quotes can be changed")
+    old = q.engine_input or {}
+    title = body.title or q.title
+    pricing_input = PricingInput(
+        labor_lines=[LaborLine(**l.model_dump(exclude={"skill_id"})) for l in body.labor_lines],
+        material_lines=[MaterialLine(**m.model_dump()) for m in body.material_lines],
+        overhead_pct=old["overhead_pct"],
+        profit_margin_pct=old["profit_margin_pct"],
+        tax_rate=old["tax_rate"],
+        title=title,
+    )
+    try:
+        result = compute(pricing_input)
+    except PricingError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    photo = (q.breakdown or {}).get("photo_analysis")
+    q.title = title
+    q.line_items = [*result.labor_lines, *result.material_lines]
+    q.subtotal, q.tax_amount, q.total = (
+        result.recommended_price, result.tax_amount, result.total_with_tax)
+    q.breakdown = {**result.as_dict(), **({"photo_analysis": photo} if photo else {})}
+    q.engine_input = pricing_input.snapshot()
+    q.engine_result = result.as_dict()
+    await audit(session, "quote.draft_updated", ctx=ctx, quote_id=q.quote_id,
+                recommended_price=result.recommended_price)
+    await session.commit()
+    return {**await _wrap(q, session), "result": result.as_dict()}
 
 
 @router.get("/{quote_id}/explain")
@@ -272,8 +317,26 @@ async def send_quote(quote_id: str, request: Request,
                               content=document))
     await audit(session, "quote.sent", ctx=ctx, quote_id=q.quote_id)
     await session.commit()
-    return {"status": "sent", "quote_id": q.quote_id,
+
+    from services.quote_delivery import deliver_quote
+    delivery = await deliver_quote(session, q, approval_url)
+    return {"status": "sent", "quote_id": q.quote_id, "delivery": delivery,
             "approval_url": approval_url, "document": document}
+
+
+def customer_view(document: dict) -> dict:
+    """The part of a quote document a customer may see: what the work is and
+    what it costs them. Rates, unit costs, overhead and margin stay private."""
+    totals = document["totals"]
+    return {
+        "company": document["company"],
+        "quote": document["quote"],
+        "customer": document["customer"],
+        "items": (["Labor"] if document["labor_lines"] else []) + [
+            f"{m.get('name', 'Materials')} × {m.get('quantity', 1):g}"
+            for m in document["material_lines"]],
+        "totals": {k: totals[k] for k in ("recommended_price", "tax_amount", "total_with_tax")},
+    }
 
 
 async def build_quote_document(session: AsyncSession, q: QuoteModel,

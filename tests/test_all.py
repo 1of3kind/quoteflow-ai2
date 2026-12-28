@@ -109,11 +109,11 @@ class TestConversationManager:
 class TestResponseTemplates:
     def test_greeting_response(self):
         resp = get_response("greeting")
-        assert "E-ZFlow" in resp
+        assert "get you a quote" in resp
 
     def test_analyzing_response(self):
         resp = get_response("analyzing")
-        assert "analyzing" in resp
+        assert "got your photos" in resp
 
 
 class TestDatabaseURLNormalization:
