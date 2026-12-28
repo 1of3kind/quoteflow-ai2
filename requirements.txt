@@ -6,6 +6,7 @@ httpx==0.26.0
 twilio==8.12.0
 celery==5.3.6
 redis==5.0.1
+kombu==5.3.7  # newer kombu requires redis>=6.1 and stops the worker from starting
 pillow==10.2.0
 openai==1.12.0
 python-jose[cryptography]==3.3.0
