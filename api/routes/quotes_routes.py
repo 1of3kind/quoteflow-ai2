@@ -2,12 +2,15 @@
 customer-facing document, and the approve → job → materials → schedule
 workflow (GATE 3, GATE 10). Every query is org-scoped (GATE 1)."""
 
+import asyncio
 import logging
+import os
 import secrets
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
+from typing import Annotated, Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,12 +18,15 @@ from core.database import (
     get_session, OrganizationModel, QuoteModel, JobModel, OrgCustomerModel,
     MaterialOrderModel, DocumentModel,
 )
+from core.auth import RateLimiter
+from core.image_analyzer import get_analyzer
 from core.pricing_engine import (
     PricingInput, LaborLine, MaterialLine, compute, recompute, PricingError,
 )
 from core.rbac import require_permission
 from core.tenancy import AuthContext, get_current_user, scoped_or_404, audit
 from payments.billing import get_billing_service, BillingError
+from services.email_media import download_email_photo
 
 logger = logging.getLogger("api.quotes")
 
@@ -153,6 +159,73 @@ async def create_quote(body: CreateQuoteIn,
         "explanation": result.explanation_text(),
         "expires_at": quote.expires_at.isoformat(),
     }
+
+
+# Each photo is a paid AI call, and failed reads don't count against the plan.
+photo_rate_limiter = RateLimiter(max_requests=20, window_seconds=600)
+
+
+class PhotoQuoteIn(BaseModel):
+    org_customer_id: str
+    trade: Literal["landscaping", "roofing", "plumbing", "autobody", "electrical"]
+    # Inline "data:image/...;base64," photos, never URLs: the server must not
+    # fetch addresses a user supplies. The app shrinks photos before upload.
+    photos: list[Annotated[str, Field(pattern=r"^data:image/", max_length=5_600_000)]] = Field(
+        min_length=1, max_length=5)
+
+
+@router.post("/photos", status_code=201)
+async def create_quote_from_photos(body: PhotoQuoteIn,
+                                   ctx: AuthContext = Depends(require_permission("quotes:write")),
+                                   session: AsyncSession = Depends(get_session)):
+    """Contractor adds job photos in the app and gets a draft to check."""
+    from workers.celery_tasks import _engine_quote_for_analysis
+
+    allowance = await get_billing_service().check_quote_allowance(session, ctx.organization_id)
+    if not allowance["allowed"]:
+        raise HTTPException(status_code=402, detail={
+            "message": "Subscription does not allow quote creation",
+            "state": allowance.get("state"), "reason": allowance.get("reason"),
+        })
+    await scoped_or_404(session, OrgCustomerModel, body.org_customer_id, ctx, "Customer")
+    await session.commit()  # don't hold a database connection while the AI reads photos
+
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    # Sample data is for development. Real customers never get made-up numbers.
+    if not api_key and os.getenv("APP_ENV", "development") == "production":
+        raise HTTPException(status_code=503,
+                            detail="Photo quotes aren't set up yet. Create the quote below instead.")
+    if not photo_rate_limiter.allow(ctx.organization_id, "photo_quote"):
+        raise HTTPException(status_code=429,
+                            detail="Too many photo quotes at once. Try again in a few minutes.")
+
+    paths = []
+    try:
+        try:
+            for photo in body.photos:
+                paths.append(await asyncio.to_thread(download_email_photo, photo))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Photos must be JPEG, PNG, WebP or GIF images")
+        analysis = await get_analyzer(api_key, mock=not api_key).analyze_batch(paths, body.trade)
+    finally:
+        for path in paths:
+            os.unlink(path)
+    if analysis.confidence <= 0:
+        raise HTTPException(status_code=502,
+                            detail="The photos couldn't be read. Try again, or create the quote below.")
+
+    customer = await scoped_or_404(session, OrgCustomerModel, body.org_customer_id, ctx, "Customer")
+    draft = await _engine_quote_for_analysis(ctx.organization_id, body.trade, analysis,
+                                             session=session, customer=customer)
+    quote = await session.get(QuoteModel, draft["quote_id"])
+    quote.created_by = ctx.user_id
+    org = await session.get(OrganizationModel, ctx.organization_id)
+    if "first_quote_generated" not in (org.onboarding or []):
+        org.onboarding = [*(org.onboarding or []), "first_quote_generated"]
+    await audit(session, "quote.created_from_photos", ctx=ctx, quote_id=quote.quote_id,
+                photos=len(body.photos))
+    await session.commit()
+    return _quote_out(quote, customer.name)
 
 
 def _quote_out(q: QuoteModel, customer_name: str | None = None) -> dict:

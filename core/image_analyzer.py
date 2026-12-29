@@ -146,7 +146,8 @@ class VisionAnalyzer:
 
         from io import BytesIO
         buffer = BytesIO()
-        img.save(buffer, format="JPEG", quality=85)
+        # JPEG has no transparency: PNG screenshots would otherwise fail to save.
+        img.convert("RGB").save(buffer, format="JPEG", quality=85)
         return base64.b64encode(buffer.getvalue()).decode()
 
     def _build_prompt(self, trade: str) -> str:
