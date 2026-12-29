@@ -1,5 +1,7 @@
 # Running on Railway
 
+On the free plan (three services), follow [DEPLOY.md](../DEPLOY.md) instead.
+
 Four services in one project:
 
 | Service | Source | Start command |
