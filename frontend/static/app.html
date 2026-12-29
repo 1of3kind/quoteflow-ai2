@@ -72,6 +72,16 @@
   .error-banner{display:none;background:rgba(248,113,113,.12);color:var(--bad);border:1px solid rgba(248,113,113,.4);
     padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:.9rem}
   .error-banner.ok{display:block;background:rgba(52,211,153,.12);color:var(--ok);border-color:rgba(52,211,153,.4)}
+  /* phones: menu becomes one swipeable row, wide tables scroll inside their panel */
+  @media (max-width:760px){
+    .topbar{flex-wrap:wrap;height:auto;padding:10px 14px 6px;gap:8px}
+    .topbar .tabs{order:3;width:100%;flex-wrap:nowrap;overflow-x:auto}
+    .topbar .tab{flex:0 0 auto}
+    #who{display:none}
+    .content{padding:16px 12px 60px}
+    .panel{padding:16px;overflow-x:auto}
+    .cols-2{grid-template-columns:minmax(0,1fr)}
+  }
 </style>
 </head>
 <body>
