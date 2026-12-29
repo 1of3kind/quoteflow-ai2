@@ -13,7 +13,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from core.database import Base, normalize_database_url
+from core.database import Base, normalize_database_url, wait_for_database
 
 config = context.config
 if config.config_file_name is not None:
@@ -50,8 +50,8 @@ def _run_sync_migrations(connection: Connection) -> None:
 
 
 def _run_async_migrations() -> None:
-    connectable = async_engine_from_config(
-        {"sqlalchemy.url": _url()}, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    connectable = wait_for_database(async_engine_from_config(
+        {"sqlalchemy.url": _url()}, prefix="sqlalchemy.", poolclass=pool.NullPool))
 
     async def _connect_and_migrate() -> None:
         async with connectable.connect() as connection:

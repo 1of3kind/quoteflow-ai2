@@ -6,7 +6,9 @@ appointments, and contractor accounts survive restarts and scale across
 multiple web/worker instances.
 """
 
+import asyncio
 import os
+import time
 import logging
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, AsyncGenerator
@@ -14,8 +16,9 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from sqlalchemy import (
     Column, String, Integer, Float, Boolean, DateTime, Text,
-    ForeignKey, JSON, Enum as SAEnum, select, update, delete, and_, or_,
+    ForeignKey, JSON, Enum as SAEnum, select, update, delete, and_, or_, event,
 )
+from sqlalchemy.util import await_only
 from sqlalchemy.ext.asyncio import (
     create_async_engine, AsyncSession, async_sessionmaker, AsyncEngine,
 )
@@ -63,9 +66,41 @@ def get_engine_args(url: str) -> dict:
     """Return dialect-appropriate engine arguments."""
     if "sqlite" in url:
         return {"echo": False}
-    return {"echo": False, "pool_size": 10, "max_overflow": 20}
+    # pre_ping replaces pooled connections the server closed, e.g. when it slept.
+    return {"echo": False, "pool_size": 10, "max_overflow": 20, "pool_pre_ping": True}
 
-engine: AsyncEngine = create_async_engine(DATABASE_URL, **get_engine_args(DATABASE_URL))
+
+DB_WAKE_SECONDS = 30
+
+
+def wait_for_database(async_engine: AsyncEngine) -> AsyncEngine:
+    """Retry new connections while the database starts.
+
+    Railway's free plan puts an idle database to sleep. The connection that
+    wakes it is refused for a few seconds, which failed deploys and the first
+    request after a quiet spell. Wrong passwords and names still fail at once.
+    """
+    if async_engine.dialect.driver != "asyncpg":
+        return async_engine
+    from asyncpg.exceptions import CannotConnectNowError, ConnectionDoesNotExistError
+
+    @event.listens_for(async_engine.sync_engine, "do_connect")
+    def connect(dialect, _record, cargs, cparams):
+        deadline = time.monotonic() + DB_WAKE_SECONDS
+        while True:
+            try:
+                return dialect.connect(*cargs, **cparams)
+            except (OSError, asyncio.TimeoutError, CannotConnectNowError,
+                    ConnectionDoesNotExistError) as exc:
+                if time.monotonic() >= deadline:
+                    raise
+                logger.warning("Database not ready, retrying: %s", type(exc).__name__)
+                await_only(asyncio.sleep(1))
+
+    return async_engine
+
+engine: AsyncEngine = wait_for_database(
+    create_async_engine(DATABASE_URL, **get_engine_args(DATABASE_URL)))
 AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 Base = declarative_base()
@@ -75,7 +110,7 @@ def set_database_url(new_url: str):
     """Dynamically update the active engine and sessionmaker (used for testing/in-memory SQLite)."""
     global DATABASE_URL, engine, AsyncSessionLocal
     DATABASE_URL = normalize_database_url(new_url)
-    engine = create_async_engine(DATABASE_URL, **get_engine_args(DATABASE_URL))
+    engine = wait_for_database(create_async_engine(DATABASE_URL, **get_engine_args(DATABASE_URL)))
     AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     return engine
 
