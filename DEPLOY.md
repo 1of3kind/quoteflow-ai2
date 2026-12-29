@@ -16,7 +16,7 @@ Name them exactly as above, because the variables refer to those names.
 
 Start command:
 
-`/bin/sh -c 'exec redis-server --bind "*" --requirepass "$REDIS_PASSWORD" --save ""'`
+`/bin/sh -c 'exec redis-server --requirepass "$REDIS_PASSWORD" --save ""'`
 
 Variable: `REDIS_PASSWORD`, a long random value (letters and digits only).
 
