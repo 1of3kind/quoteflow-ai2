@@ -392,6 +392,42 @@ RENDER.quotes = async ()=>{
     api('/org/customers'), api('/quotes'), api('/org/skills')]);
   const pane = $('#tab-quotes'); pane.innerHTML='';
 
+  const photo = el('div',{class:'panel'},`<h3>Quote from photos</h3>
+    <p class="muted">Take or choose up to 5 photos of the job. You get a draft with a labor estimate to check. Nothing goes to the customer until you send it.</p>
+    ${customers.customers.length===0?`<p class="muted">First add a customer.
+      <button class="btn" onclick="switchTab('customers')">Add a customer</button></p>`:`
+    <div class="row">
+      <div><label for="p-cust">Customer</label><select id="p-cust">${customers.customers.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></div>
+      <div><label for="p-trade">Trade</label><select id="p-trade">
+        ${['roofing','plumbing','electrical','landscaping','autobody'].map(t=>`<option>${t}</option>`).join('')}</select></div>
+      <input id="p-files" type="file" accept="image/*" multiple hidden>
+      <button class="btn primary" id="p-go">Add photos</button>
+    </div>
+    <p class="muted" id="p-status" role="status"></p>`}`);
+  pane.appendChild(photo);
+  if(customers.customers.length){
+    const files = photo.querySelector('#p-files'), go = photo.querySelector('#p-go');
+    const status = photo.querySelector('#p-status');
+    go.onclick = ()=>files.click();
+    files.onchange = async ()=>{
+      const chosen = [...files.files]; files.value = '';
+      if(!chosen.length) return;
+      if(chosen.length>5) return showBanner('Choose up to 5 photos');
+      go.disabled = true;
+      status.textContent = `Reading ${chosen.length} photo${chosen.length>1?'s':''}. This can take up to a minute.`;
+      try{
+        const photos = [];
+        for(const f of chosen) photos.push(await shrinkPhoto(f));
+        const q = await api('/quotes/photos',{method:'POST',body:{
+          org_customer_id: photo.querySelector('#p-cust').value,
+          trade: photo.querySelector('#p-trade').value, photos}});
+        showBanner(`Draft ready: ${money(q.total)} with tax, labor only. Check the hours and add materials.`, true);
+        if(activeTab==='quotes'){ await RENDER.quotes(); await editDraft(q.quote_id); }
+      }catch(err){ showBanner(err.message) }
+      finally{ go.disabled = false; status.textContent = '' }
+    };
+  }
+
   const form = el('div',{class:'panel'},`<h3>New quote</h3>
     ${customers.customers.length===0?`<p class="muted">First add a customer — quotes are always for one person or business.
       <button class="btn" onclick="switchTab('customers')">Add a customer</button></p>`:''}
@@ -447,6 +483,22 @@ RENDER.quotes = async ()=>{
     :`<p class="muted">No quotes yet — create one above or use the Assistant.</p>`));
   pane.appendChild(table);
 };
+
+// Phone photos are several MB, and iPhones may use HEIC. Send a small JPEG.
+async function shrinkPhoto(file){
+  const url = URL.createObjectURL(file);
+  try{
+    const img = new Image(); img.src = url;
+    try{ await img.decode() }catch{ throw new Error(`Couldn't open ${file.name}. Try a JPEG or PNG photo.`) }
+    const scale = Math.min(1, 1600/Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth*scale)); canvas.height = Math.max(1, Math.round(img.naturalHeight*scale));
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0,0,canvas.width,canvas.height);
+    g.drawImage(img,0,0,canvas.width,canvas.height);
+    return canvas.toDataURL('image/jpeg',.85);
+  }finally{ URL.revokeObjectURL(url) }
+}
 
 window.editDraft = async (id)=>{
   try{

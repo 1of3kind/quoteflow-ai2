@@ -75,7 +75,8 @@ async def _quote_session(existing=None):
 
 async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
                                      phone: Optional[str] = None,
-                                     email: Optional[str] = None, session=None) -> dict:
+                                     email: Optional[str] = None, session=None,
+                                     customer=None) -> dict:
     """Build a PricingInput from the org's settings + skill rates and the
     image analysis, compute it with the authoritative engine, and persist
     the quote as a DRAFT. A photo gives a rough labor estimate and no
@@ -123,7 +124,7 @@ async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
             title=f"{trade.title()} service",
         )
         result = compute(pricing_input)
-        customer = await _find_or_create_customer(session, organization_id, phone, email)
+        customer = customer or await _find_or_create_customer(session, organization_id, phone, email)
         quote_id = f"Q-{trade[:3].upper()}-{secrets.token_hex(4).upper()}"
         valid_days = settings.get("valid_days", 14)
         quote = QuoteModel(
