@@ -393,7 +393,7 @@ RENDER.quotes = async ()=>{
   const pane = $('#tab-quotes'); pane.innerHTML='';
 
   const photo = el('div',{class:'panel'},`<h3>Quote from photos</h3>
-    <p class="muted">Take or choose up to 5 photos of the job. You get a draft with a labor estimate to check. Nothing goes to the customer until you send it.</p>
+    <p class="muted">Take or choose up to 5 photos of the job. You get a draft with estimated labor and materials to check. Nothing goes to the customer until you send it.</p>
     ${customers.customers.length===0?`<p class="muted">First add a customer.
       <button class="btn" onclick="switchTab('customers')">Add a customer</button></p>`:`
     <div class="row">
@@ -421,7 +421,8 @@ RENDER.quotes = async ()=>{
         const q = await api('/quotes/photos',{method:'POST',body:{
           org_customer_id: photo.querySelector('#p-cust').value,
           trade: photo.querySelector('#p-trade').value, photos}});
-        showBanner(`Draft ready: ${money(q.total)} with tax, labor only. Check the hours and add materials.`, true);
+        showBanner(`Draft ready: ${money(q.total)} with tax${q.photo_analysis?.materials_visible?.length
+          ? '. Check the hours, materials and prices.' : ', labor only. Check the hours and add materials.'}`, true);
         if(activeTab==='quotes'){ await RENDER.quotes(); await editDraft(q.quote_id); }
       }catch(err){ showBanner(err.message) }
       finally{ go.disabled = false; status.textContent = '' }
@@ -507,7 +508,9 @@ window.editDraft = async (id)=>{
     const pane = $('#tab-quotes');
     pane.querySelector('#draft-editor')?.remove();
     const box = el('div',{class:'panel',id:'draft-editor'},`<h3>Edit draft for ${esc(q.customer_name||'customer')}</h3>
-      ${photo?`<p class="muted">From photos: ${esc(photo.notes||'no notes')} Seen: ${esc((photo.materials_visible||[]).join(', ')||'nothing listed')}. Check the hours and add materials before sending.</p>`:''}
+      ${photo?`<p class="muted">From photos: ${esc(photo.notes||'no notes')} ${(input.material_lines||[]).length
+        ? photo.checked ? '' : 'Check the hours, materials and prices before sending. Prices marked “AI estimate” are not from a store.'
+        : 'No materials listed. Check the hours and add materials before sending.'}</p>`:''}
       <div class="row"><div><label>Job title</label><input id="d-title" value="${esc(q.title||'')}"></div></div>
       <div id="d-labor"></div><div id="d-mats"></div>
       <button class="btn" id="d-add">Add material</button>
@@ -519,10 +522,16 @@ window.editDraft = async (id)=>{
         <div><label>Rate per hour</label><input class="r" type="number" min="0" step="0.01" value="${+l.hourly_rate}"></div>`);
       row.line = l; labor.appendChild(row);
     });
-    const addMat = (m={})=>mats.appendChild(el('div',{class:'row'},`<div><label>Material</label><input class="n" value="${esc(m.name||'')}"></div>
-        <div><label>Unit cost</label><input class="c" type="number" min="0" step="0.01" value="${+m.unit_cost||0}"></div>
-        <div><label>Quantity</label><input class="q" type="number" min="0" step="any" value="${m.quantity??1}"></div>`));
-    (input.material_lines||[]).forEach(addMat);
+    const source = {catalog:' (your price)', estimate:' (AI estimate)'};
+    const addMat = (m={})=>{
+      const row = el('div',{class:'row'},`<div><label>Material</label><input class="n" value="${esc(m.name||'')}"></div>
+        <div><label>Unit cost${source[!photo?.checked && photo?.price_sources?.[m.name]]||''}</label><input class="c" type="number" min="0" step="0.01" value="${+m.unit_cost||0}"></div>
+        <div><label>Quantity${m.unit&&m.unit!=='each'?` (${esc(m.unit)})`:''}</label><input class="q" type="number" min="0" step="any" value="${m.quantity??1}"></div>
+        <button class="btn x">Remove</button>`);
+      row.unit = m.unit||'each'; row.querySelector('.x').onclick = ()=>row.remove();
+      mats.appendChild(row);
+    };
+    (input.material_lines||[]).forEach(m=>addMat(m));
     if(!(input.material_lines||[]).length) addMat();
     box.querySelector('#d-add').onclick = ()=>addMat();
     box.querySelector('#d-save').onclick = async ()=>{
@@ -532,7 +541,7 @@ window.editDraft = async (id)=>{
           labor_lines: [...labor.children].map(x=>({skill_name:x.line.skill_name, skill_level:x.line.skill_level,
             workers:+x.querySelector('.w').value, hours:+x.querySelector('.h').value, hourly_rate:+x.querySelector('.r').value})),
           material_lines: [...mats.children].filter(x=>x.querySelector('.n').value.trim()).map(x=>({
-            name:x.querySelector('.n').value.trim(), unit_cost:+x.querySelector('.c').value, quantity:+x.querySelector('.q').value}))}});
+            name:x.querySelector('.n').value.trim(), unit:x.unit, unit_cost:+x.querySelector('.c').value, quantity:+x.querySelector('.q').value}))}});
         showBanner(`Draft saved. New total ${money(d.total)} with tax`, true);
         switchTab('quotes');
       }catch(err){ showBanner(err.message) }
@@ -551,6 +560,10 @@ window.quoteAction = async (action, id)=>{
       const q = await api(`/quotes/${id}`);
       if(q.photo_analysis && !(q.result.material_lines||[]).length
          && !confirm(`This price (${money(q.total)}) came from photos and has no materials in it. Send it anyway?`)) return;
+      if((q.result.material_lines||[]).some(m=>!m.unit_cost)
+         && !confirm('Some materials on this quote are priced at $0. Send it anyway?')) return;
+      if(q.photo_analysis && !q.photo_analysis.checked && (q.result.material_lines||[]).length
+         && !confirm(`The hours and materials in this price (${money(q.total)}) are estimates you haven't saved as checked. Send it anyway?`)) return;
       const d = await api(`/quotes/${id}/send`,{method:'POST'});
       if(d.delivery.delivered) showBanner(`Quote sent by ${[d.delivery.sms&&'text',d.delivery.email&&'email'].filter(Boolean).join(' and ')}`, true);
       else prompt("We couldn't text or email this customer. Copy this link and send it to them:", d.approval_url);

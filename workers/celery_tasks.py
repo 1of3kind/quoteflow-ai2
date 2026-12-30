@@ -79,12 +79,14 @@ async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
                                      customer=None) -> dict:
     """Build a PricingInput from the org's settings + skill rates and the
     image analysis, compute it with the authoritative engine, and persist
-    the quote as a DRAFT. A photo gives a rough labor estimate and no
-    materials, so the contractor completes it before a customer sees a price."""
+    the quote as a DRAFT. A photo gives a rough labor estimate and a
+    suggested materials list, priced from the contractor's catalog when it has the
+    item. The contractor checks both before a customer sees a price."""
     from core.database import (
         OrganizationModel, SkillRateModel, QuoteModel,
     )
-    from core.pricing_engine import PricingInput, LaborLine, compute
+    from core.pricing_engine import PricingInput, LaborLine, MaterialLine, compute
+    from services.photo_jobs import photo_catalog, price_materials
     from sqlalchemy import select
 
     hours = _COMPLEXITY_HOURS.get((analysis.complexity or "medium").lower(), 5.0)
@@ -112,12 +114,16 @@ async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
                     rate = skill.hourly_rate
                     skill_name = skill.name
 
+        materials = price_materials(
+            analysis.materials, await photo_catalog(session, organization_id)) if analysis.materials else []
         pricing_input = PricingInput(
             labor_lines=[LaborLine(
                 skill_name=skill_name, skill_level=skill_level,
                 workers=1, hours=round(hours, 2), hourly_rate=rate,
             )],
-            material_lines=[],
+            material_lines=[MaterialLine(
+                name=m["name"], unit_cost=m["unit_cost"], quantity=m["quantity"], unit=m["unit"],
+            ) for m in materials],
             overhead_pct=settings.get("overhead_pct", 0.15),
             profit_margin_pct=settings.get("profit_margin_pct", 0.20),
             tax_rate=settings.get("tax_rate", 0.08),
@@ -142,6 +148,7 @@ async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
             breakdown={**result.as_dict(), "photo_analysis": {
                 "confidence": analysis.confidence, "notes": analysis.notes,
                 "materials_visible": analysis.materials_visible,
+                "price_sources": {m["name"]: m["price_source"] for m in materials},
             }},
             engine_input=pricing_input.snapshot(),
             engine_result=result.as_dict(),
@@ -156,7 +163,7 @@ async def _engine_quote_for_analysis(organization_id: str, trade: str, analysis,
         await session.flush()
 
     return {"quote_id": quote_id, "total": result.total_with_tax,
-            "customer_name": customer.name}
+            "materials": len(materials), "customer_name": customer.name}
 
 
 async def _find_or_create_customer(session, organization_id: str,
@@ -234,6 +241,7 @@ async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], tra
     """Analyze photos, draft a quote, and hand it to the contractor."""
     from core import database
     from payments.billing import get_billing_service
+    from services.photo_jobs import photo_catalog
 
     conv = await conversation_mgr.get(customer_id)
     phone = conv.customer_phone if conv else None
@@ -242,6 +250,7 @@ async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], tra
 
     async with _quote_session(session) as allowance_session:
         allowance = await get_billing_service().check_quote_allowance(allowance_session, organization_id)
+        catalog = await photo_catalog(allowance_session, organization_id)
 
     problem = analysis = None
     if not photo_paths:
@@ -254,7 +263,8 @@ async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], tra
         if not api_key and os.getenv("APP_ENV", "development") == "production":
             problem = "Photo analysis isn't set up."
         else:
-            analysis = await get_analyzer(api_key, mock=not api_key).analyze_batch(photo_paths, trade)
+            analysis = await get_analyzer(api_key, mock=not api_key).analyze_batch(
+                photo_paths, trade, catalog=catalog)
             if analysis.confidence <= 0:
                 problem = "The photos couldn't be read."
 
@@ -277,6 +287,8 @@ async def _draft_quote_from_photos(customer_id: str, photo_paths: List[str], tra
 
 async def _draft_followthrough(customer_id, organization_id, trade, draft):
     from core import database
+    covers, check = (("labor and suggested materials", "Check the materials, prices and hours")
+                     if draft.get("materials") else ("labor only", "Add materials, check the hours"))
     # The quote is saved. A failed alert must not trigger a retry and a duplicate.
     try:
         await conversation_mgr.set_quote_id(customer_id, draft["quote_id"])
@@ -284,8 +296,8 @@ async def _draft_followthrough(customer_id, organization_id, trade, draft):
             await notify_owner(
                 session, organization_id, f"Draft {trade} quote ready to check",
                 f"{draft['customer_name']} sent photos for a {trade} job. "
-                f"Draft {draft['quote_id']} covers labor only (${draft['total']:,.2f} with tax). "
-                "Add materials, check the hours, then send it from Quotes.")
+                f"Draft {draft['quote_id']} covers {covers} (${draft['total']:,.2f} with tax). "
+                f"{check}, then send it from Quotes.")
     except Exception as e:
         logger.error("Draft %s saved but follow-through failed: %s", draft["quote_id"], e)
 

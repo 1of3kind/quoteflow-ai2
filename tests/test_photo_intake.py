@@ -259,7 +259,7 @@ async def test_concurrent_postgres_messages_and_workers(client, org_a, outbox):
     ])
     assert {job for job, _ in jobs} == {job_id}
 
-    async def analyze(*args):
+    async def analyze(*args, **kwargs):
         await asyncio.sleep(0.1)
         return _analysis(0.9)
 

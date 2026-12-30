@@ -9,12 +9,41 @@ import uuid
 from sqlalchemy import select
 
 from core import database as db
-from core.database import ConversationModel, PhotoQuoteJobModel, QuoteModel
+from core.database import (
+    CatalogItemModel, ConversationModel, PhotoQuoteJobModel, QuoteModel, SupplierModel,
+)
 
 PHOTO_BATCH_SECONDS = 60
 MAX_JOB_PHOTOS = 10
+MAX_CATALOG_ITEMS = 200  # keeps the AI request small
 JOB_WINDOW = timedelta(hours=24)  # photos after this are a new job
 MAX_JOB_PAYLOAD = 28 * 1024 * 1024  # up to 20 MB of base64-encoded email images
+
+
+async def photo_catalog(session, organization_id) -> list[dict]:
+    """The contractor's own materials, cheapest first when a name repeats."""
+    rows = (await session.execute(select(CatalogItemModel).join(
+        SupplierModel, SupplierModel.id == CatalogItemModel.supplier_id).where(
+        CatalogItemModel.organization_id == organization_id,
+        CatalogItemModel.is_active.is_(True), SupplierModel.is_active.is_(True),
+    ).order_by(CatalogItemModel.name, CatalogItemModel.unit_price)
+        .limit(MAX_CATALOG_ITEMS))).scalars().all()
+    return [{"name": i.name, "unit": i.unit, "unit_price": i.unit_price} for i in rows]
+
+
+def price_materials(materials: list[dict], catalog: list[dict]) -> list[dict]:
+    """Use the contractor's price where the catalog has the item. Any other
+    price is the AI's estimate, and is marked so the contractor checks it."""
+    own = {}
+    for item in catalog:
+        own.setdefault(item["name"].strip().lower(), item)
+    priced = []
+    for m in materials:
+        item = own.get(m["name"].strip().lower())
+        priced.append({**m, "name": item["name"], "unit": item["unit"],
+                       "unit_cost": item["unit_price"], "price_source": "catalog"}
+                      if item else {**m, "price_source": "estimate"})
+    return priced
 
 
 async def add_job_photos(customer_id, organization_id, trade, photos, source):

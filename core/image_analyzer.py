@@ -3,14 +3,17 @@
 import base64
 import json
 import logging
-from typing import Dict, List, Optional
-from dataclasses import dataclass
+import math
+from typing import List, Optional
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 from PIL import Image
 
 logger = logging.getLogger("image_analyzer")
+
+MAX_MATERIALS = 20
 
 
 @dataclass
@@ -24,6 +27,8 @@ class ImageAnalysis:
     confidence: float
     notes: str
     suggested_photos: List[str]
+    # What to buy: name, quantity, unit and an estimated unit_cost.
+    materials: List[dict] = field(default_factory=list)
 
 
 class VisionAnalyzer:
@@ -36,18 +41,24 @@ class VisionAnalyzer:
 
     async def analyze_image(self, image_path: str, trade: str) -> ImageAnalysis:
         """Analyze a single work photo. Falls back to default analysis on failure."""
-        # Validate the image before sending
-        if not self._validate_image(image_path):
-            logger.warning(f"Image validation failed for {image_path}, using default analysis")
+        return await self.analyze_batch([image_path], trade)
+
+    async def analyze_batch(self, image_paths: List[str], trade: str,
+                            catalog: Optional[List[dict]] = None) -> ImageAnalysis:
+        """Analyze all photos of one job in a single request, so materials seen
+        in several photos are counted once. Unreadable photos are skipped."""
+        images = []
+        for path in image_paths:
+            if not self._validate_image(path):
+                continue
+            try:
+                images.append(self._encode_image(path))
+            except Exception as e:
+                logger.error(f"Failed to encode image {path}: {e}")
+        if not images:
             return self._default_analysis(trade)
 
-        try:
-            encoded = self._encode_image(image_path)
-        except Exception as e:
-            logger.error(f"Failed to encode image {image_path}: {e}")
-            return self._default_analysis(trade)
-
-        prompt = self._build_prompt(trade)
+        prompt = self._build_prompt(trade) + self._materials_prompt(catalog)
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -59,23 +70,24 @@ class VisionAnalyzer:
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are an expert contractor estimator with 20 years of field experience. Analyze the provided work photo and extract structured data for quote generation. Be precise, conservative, and realistic in your estimates. If you cannot determine something with confidence, note that uncertainty.",
+                    "content": "You are an expert contractor estimator with 20 years of field experience. Analyze the provided work photos, which all show one job, and extract structured data for quote generation. Be precise, conservative, and realistic in your estimates. If you cannot determine something with confidence, note that uncertainty.",
                 },
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": prompt},
-                        {
+                        *({
                             "type": "image_url",
                             "image_url": {
                                 "url": f"data:image/jpeg;base64,{encoded}",
                                 "detail": "high",
                             },
-                        },
+                        } for encoded in images),
                     ],
                 },
             ],
-            "max_tokens": 800,
+            "max_tokens": 2000,
+            "response_format": {"type": "json_object"},
             "temperature": 0.2,
         }
 
@@ -120,21 +132,6 @@ class VisionAnalyzer:
             logger.warning(f"Invalid image file {image_path}: {e}")
             return False
 
-    async def analyze_batch(self, image_paths: List[str], trade: str) -> ImageAnalysis:
-        """Analyze multiple photos and merge results."""
-        analyses = []
-        for path in image_paths:
-            try:
-                analysis = await self.analyze_image(path, trade)
-                analyses.append(analysis)
-            except Exception as e:
-                logger.error(f"Failed to analyze {path}: {e}")
-
-        if not analyses:
-            return self._default_analysis(trade)
-
-        return self._merge_analyses(analyses, trade)
-
     def _encode_image(self, image_path: str) -> str:
         """Resize and base64 encode image."""
         img = Image.open(image_path)
@@ -156,9 +153,8 @@ class VisionAnalyzer:
 - Estimated square footage of work area
 - Complexity level (low/medium/high)
 - Access difficulty (easy/moderate/hard)
-- Visible materials needed
 - Any problem areas
-Return as JSON: {"sqft": number, "complexity": "low|medium|high", "access": "easy|moderate|hard", "materials": [...], "notes": "..."}""",
+Return as JSON: {"sqft": number, "complexity": "low|medium|high", "access": "easy|moderate|hard", "notes": "..."}""",
             "roofing": """Analyze this roofing photo. Extract:
 - Estimated roof square footage
 - Roof pitch (low/medium/steep)
@@ -185,6 +181,49 @@ Return as JSON: {"outlet_count": number, "amperage": 120|240|480, "wiring_type":
         }
         return prompts.get(trade, "Analyze this work photo and provide detailed assessment.")
 
+    def _materials_prompt(self, catalog: Optional[List[dict]]) -> str:
+        text = """
+
+Also add a "materials" key to that JSON: the materials to buy for this job, as
+[{"name": "...", "quantity": number, "unit": "...", "unit_cost": number}].
+- List only what the work shown needs, 12 items at most. No tools and no labor.
+- Quantity is in the unit the material is sold in (bundle, roll, sheet, box, each), rounded up.
+- If the full size can't be judged, cover only the visible work area and say so in "notes".
+- unit_cost is a typical US retail price in dollars for one unit, before tax.
+- If nothing needs buying, use []."""
+        if catalog:
+            items = json.dumps([{"name": c["name"], "unit": c["unit"]} for c in catalog])
+            text += ("\nThe contractor stocks the items below. When one fits, copy its name exactly "
+                     f"and count in its unit:\n{items}")
+        return text
+
+    @staticmethod
+    def _parse_materials(raw) -> List[dict]:
+        """Keep only usable lines: AI output must never break the pricing engine."""
+        def number(value, default, top):
+            try:
+                n = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return n if math.isfinite(n) and 0 <= n <= top else default
+
+        lines, seen = [], set()
+        for m in raw if isinstance(raw, list) else []:
+            m = {"name": m} if isinstance(m, str) else m
+            if not isinstance(m, dict):
+                continue
+            name = str(m.get("name") or "").strip()[:255]
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            lines.append({
+                "name": name,
+                "quantity": number(m.get("quantity"), 1.0, 10_000) or 1.0,
+                "unit": str(m.get("unit") or "each").strip()[:32] or "each",
+                "unit_cost": round(number(m.get("unit_cost"), 0.0, 100_000), 2),
+            })
+        return lines[:MAX_MATERIALS]
+
     def _parse_response(self, content: str, trade: str) -> ImageAnalysis:
         """Parse AI response into structured analysis."""
         import re
@@ -201,51 +240,20 @@ Return as JSON: {"outlet_count": number, "amperage": 120|240|480, "wiring_type":
                 data = json.loads(content[start:end])
             except Exception:
                 data = {}
+        if not isinstance(data, dict):
+            data = {}
+        materials = self._parse_materials(data.get("materials"))
 
         return ImageAnalysis(
             trade=trade,
             estimated_sqft=data.get("sqft") or data.get("roof_sqft"),
             complexity=data.get("complexity", "medium"),
             damage_level=data.get("damage"),
-            materials_visible=data.get("materials", []),
+            materials_visible=[m["name"] for m in materials],
+            materials=materials,
             access_difficulty=data.get("access", "moderate"),
             confidence=0.75,
             notes=data.get("notes", ""),
-            suggested_photos=[],
-        )
-
-    def _merge_analyses(self, analyses: List[ImageAnalysis], trade: str) -> ImageAnalysis:
-        """Merge multiple photo analyses into one."""
-        complexities = {"low": 1, "medium": 2, "high": 3}
-        max_complexity = max(analyses, key=lambda a: complexities.get(a.complexity, 2))
-
-        access_scores = {"easy": 1, "moderate": 2, "hard": 3}
-        max_access = max(analyses, key=lambda a: access_scores.get(a.access_difficulty, 2))
-
-        sqfts = [a.estimated_sqft for a in analyses if a.estimated_sqft]
-        avg_sqft = sum(sqfts) / len(sqfts) if sqfts else None
-
-        all_materials = []
-        for a in analyses:
-            all_materials.extend(a.materials_visible)
-
-        damage_levels = {"minor": 1, "moderate": 2, "major": 3}
-        analyses_with_damage = [a for a in analyses if a.damage_level]
-        max_damage = max(
-            analyses_with_damage,
-            key=lambda a: damage_levels.get(a.damage_level, 1),
-            default=None,
-        )
-
-        return ImageAnalysis(
-            trade=trade,
-            estimated_sqft=avg_sqft,
-            complexity=max_complexity.complexity,
-            damage_level=max_damage.damage_level if max_damage else None,
-            materials_visible=list(set(all_materials)),
-            access_difficulty=max_access.access_difficulty,
-            confidence=sum(a.confidence for a in analyses) / len(analyses),
-            notes=" | ".join(a.notes for a in analyses if a.notes),
             suggested_photos=[],
         )
 
@@ -265,6 +273,10 @@ Return as JSON: {"outlet_count": number, "amperage": 120|240|480, "wiring_type":
 
 class MockAnalyzer(VisionAnalyzer):
     """Returns realistic mock data for local development and testing only."""
+
+    async def analyze_batch(self, image_paths: List[str], trade: str,
+                            catalog: Optional[List[dict]] = None) -> ImageAnalysis:
+        return await self.analyze_image(image_paths[0] if image_paths else "", trade)
 
     async def analyze_image(self, image_path: str, trade: str) -> ImageAnalysis:
         mock_data = {
@@ -289,6 +301,11 @@ class MockAnalyzer(VisionAnalyzer):
                 confidence=0.80,
                 notes="Missing shingles on south face, some water staining on sheathing. Two-story home.",
                 suggested_photos=["attic_interior", "gutter_closeup"],
+                materials=[
+                    {"name": "Asphalt shingles", "quantity": 4, "unit": "bundle", "unit_cost": 38.0},
+                    {"name": "Synthetic underlayment", "quantity": 1, "unit": "roll", "unit_cost": 75.0},
+                    {"name": "Step flashing", "quantity": 10, "unit": "each", "unit_cost": 1.5},
+                ],
             ),
             "plumbing": ImageAnalysis(
                 trade="plumbing",

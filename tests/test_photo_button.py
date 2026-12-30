@@ -33,12 +33,16 @@ def analyzer(monkeypatch):
     fake = mock.Mock()
     fake.paths = []
 
-    async def analyze(paths, trade):
+    async def analyze(paths, trade, catalog=None):
         assert all(os.path.getsize(p) for p in paths)
         fake.paths = list(paths)
-        return _analysis(fake.confidence)
+        fake.catalog = catalog
+        analysis = _analysis(fake.confidence)
+        analysis.materials = fake.materials
+        return analysis
 
     fake.confidence = 0.8
+    fake.materials = []
     fake.analyze_batch = mock.AsyncMock(side_effect=analyze)
     monkeypatch.setattr(quotes_routes, "get_analyzer", lambda *a, **k: fake)
     return fake
