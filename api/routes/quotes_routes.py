@@ -27,6 +27,7 @@ from core.rbac import require_permission
 from core.tenancy import AuthContext, get_current_user, scoped_or_404, audit
 from payments.billing import get_billing_service, BillingError
 from services.email_media import download_email_photo
+from services.photo_jobs import photo_catalog
 
 logger = logging.getLogger("api.quotes")
 
@@ -188,6 +189,7 @@ async def create_quote_from_photos(body: PhotoQuoteIn,
             "state": allowance.get("state"), "reason": allowance.get("reason"),
         })
     await scoped_or_404(session, OrgCustomerModel, body.org_customer_id, ctx, "Customer")
+    catalog = await photo_catalog(session, ctx.organization_id)
     await session.commit()  # don't hold a database connection while the AI reads photos
 
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -206,7 +208,8 @@ async def create_quote_from_photos(body: PhotoQuoteIn,
                 paths.append(await asyncio.to_thread(download_email_photo, photo))
         except ValueError:
             raise HTTPException(status_code=422, detail="Photos must be JPEG, PNG, WebP or GIF images")
-        analysis = await get_analyzer(api_key, mock=not api_key).analyze_batch(paths, body.trade)
+        analysis = await get_analyzer(api_key, mock=not api_key).analyze_batch(
+            paths, body.trade, catalog=catalog)
     finally:
         for path in paths:
             os.unlink(path)
@@ -319,6 +322,8 @@ async def update_draft(quote_id: str, body: UpdateDraftIn,
     except PricingError as e:
         raise HTTPException(status_code=422, detail=str(e))
     photo = (q.breakdown or {}).get("photo_analysis")
+    if photo:
+        photo = {**photo, "checked": True}  # the contractor has reviewed this draft
     q.title = title
     q.line_items = [*result.labor_lines, *result.material_lines]
     q.subtotal, q.tax_amount, q.total = (
